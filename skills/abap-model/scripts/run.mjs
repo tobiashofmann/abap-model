@@ -5,6 +5,7 @@
 // the visual model of all ABAP objects in the source folder.
 //
 //   node <skill>/scripts/run.mjs [--dir <repo>] [--src src] [--out abap-model] [--prefix abap]
+//                                [--editor vscode] [--md docs/abap-objects.md]
 //                                [--dry-run] [--no-install] [--no-generate] [--force-update]
 //
 // Idempotent: on a repository where it already ran, it only re-creates the output folder.
@@ -15,6 +16,8 @@
 //   3. devDependencies                  @abaplint/core and mermaid (npm install -D if missing)
 //   4. .gitignore                       <out>/
 //   5. generate                         node tools/abap/generate-model.mjs --src <src> --out <out>
+//                                       (writes <out>/index.html, <out>/objects.md, <out>/model.json,
+//                                       and with --md a copy of objects.md to commit)
 //
 // Exit codes: 0 ok, 1 generation failed, 2 usage/prerequisite error.
 import { execFileSync } from "node:child_process";
@@ -27,7 +30,26 @@ const opts = parseArgs(process.argv.slice(2));
 const repo = path.resolve(opts.dir);
 const generatorRel = "tools/abap/generate-model.mjs";
 const scriptName = `${opts.prefix}:model`;
-const scriptValue = `node ${generatorRel} --src ${opts.src} --out ${opts.out}`;
+// --editor and --md already in the npm script are kept when a later run does not pass them
+const previousScript = (() => {
+  try { return JSON.parse(readFileSync(path.join(repo, "package.json"), "utf8")).scripts?.[scriptName] ?? ""; } catch { return ""; }
+})();
+if (previousScript.includes("generate-model.mjs")) {
+  if (!opts.editor) opts.editor = previousScript.match(/--editor[= ](\S+)/)?.[1] ?? "";
+  if (!opts.md) opts.md = previousScript.match(/--md[= ](\S+)/)?.[1] ?? "";
+}
+// --editor: URL scheme of the source links (vscode is the generator's default, so it is not written)
+const editorArgs = opts.editor && opts.editor !== "vscode" ? ["--editor", opts.editor] : [];
+// --md: second copy of the Markdown overview outside the (ignored, re-created) output folder
+if (opts.md) {
+  const rel = path.relative(path.join(repo, opts.out), path.join(repo, opts.md));
+  if (!rel.startsWith("..") && !path.isAbsolute(rel)) usage(`--md must be outside the output folder ${opts.out}/, which is deleted on every run`);
+  if (!/\.md$/i.test(opts.md)) usage(`--md must name a .md file: ${opts.md}`);
+  if (/\s/.test(opts.md)) usage(`--md must not contain spaces (it is written into the npm script): ${opts.md}`);
+}
+const mdArgs = opts.md ? ["--md", opts.md] : [];
+const extraArgs = [...editorArgs, ...mdArgs];
+const scriptValue = `node ${generatorRel} --src ${opts.src} --out ${opts.out}` + (extraArgs.length ? ` ${extraArgs.join(" ")}` : "");
 const deps = ["@abaplint/core", "mermaid"];
 
 const log = (status, message) => console.log(`${status.padEnd(9)} ${message}`);
@@ -143,10 +165,12 @@ if (!opts.generate) {
   process.exit(0);
 }
 try {
-  const out = execFileSync(process.execPath, [generatorRel, "--src", opts.src, "--out", opts.out],
+  const out = execFileSync(process.execPath, [generatorRel, "--src", opts.src, "--out", opts.out, ...extraArgs],
     { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   log("generate", out.trim());
   log("open", path.join(repo, opts.out, "index.html"));
+  log("open", path.join(repo, opts.out, "objects.md"));
+  if (opts.md) log("open", path.join(repo, opts.md) + " (not ignored by git: commit it to keep the overview in the repository)");
 } catch (error) {
   console.error(error.stderr || error.message);
   process.exit(1);
@@ -166,7 +190,7 @@ function npm(argv) {
 
 function parseArgs(argv) {
   const o = {
-    dir: ".", src: "src", out: "abap-model", prefix: "abap",
+    dir: ".", src: "src", out: "abap-model", prefix: "abap", editor: "", md: "",
     dryRun: false, install: true, generate: true, forceUpdate: false
   };
   for (let i = 0; i < argv.length; i++) {
@@ -180,6 +204,11 @@ function parseArgs(argv) {
     else if (/^--src(=|$)/.test(a)) o.src = value();
     else if (/^--out(=|$)/.test(a)) o.out = value();
     else if (/^--prefix(=|$)/.test(a)) o.prefix = value().replace(/:+$/, "");
+    else if (/^--md(=|$)/.test(a)) o.md = value().replace(/\\/g, "/");
+    else if (/^--editor(=|$)/.test(a)) {
+      o.editor = value();
+      if (!/^[a-z][a-z0-9+.-]*$/i.test(o.editor)) usage(`invalid --editor: ${o.editor} (a URL scheme such as vscode, cursor or none)`);
+    }
     else if (a === "--dry-run") o.dryRun = true;
     else if (a === "--no-install") o.install = false;
     else if (a === "--no-generate") o.generate = false;
@@ -192,7 +221,7 @@ function parseArgs(argv) {
 
 function usage(error) {
   if (error) console.error(error);
-  console.error("Usage: run.mjs [--dir <repo>] [--src src] [--out abap-model] [--prefix abap] " +
+  console.error("Usage: run.mjs [--dir <repo>] [--src src] [--out abap-model] [--prefix abap] [--editor vscode] [--md <file.md>] " +
     "[--dry-run] [--no-install] [--no-generate] [--force-update]");
   process.exit(error ? 2 : 0);
 }
