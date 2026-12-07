@@ -10,6 +10,8 @@
 //   - an overview of all ABAP objects (also written as objects.md), the concepts each class uses
 //     (DAO, factory, RAP, test doubles, ...), which test class tests which class, the test data the
 //     tests insert, and the authorization objects checked with AUTHORITY-CHECK or CDS access control
+//   - architecture: C4 component diagram (level 3), CRUD matrix, public methods x T100 messages x tests,
+//     and findings detected from the model
 //   - links that open the source file at the right line in VS Code (vscode://file/...)
 //
 // Every ABAP object (abapGit format, .abap/.xml) in the source folder and its subfolders is modeled.
@@ -198,9 +200,18 @@ const authObjects = collectAuthObjects();
 const testData = collectTestData();
 collectConcepts();
 collectTestRelations();
+const messageTexts = collectMessageTexts();
 const testCases = collectTestCases();
 const testDataTables = collectTestDataTables();
 const objects = collectObjects();
+const dclEntities = collectAccessControlledEntities();
+const tryContext = collectTryContext();
+const callGraph = collectCallGraph();
+const raiseSites = collectRaiseSites();
+const messageModel = collectMessages();
+const crud = collectCrud();
+const components = collectComponents();
+const findings = collectFindings();
 
 const model = {
   generated: new Date().toISOString(),
@@ -227,7 +238,11 @@ const model = {
   authObjects,
   testData,
   testCases,
-  testDataTables
+  testDataTables,
+  components,
+  crud,
+  messages: messageModel,
+  findings
 };
 
 // re-create the output from scratch, so objects removed from src disappear from the model
@@ -252,7 +267,8 @@ console.log(`ABAP model: ${objects.length} object(s), ${tables.length} table(s)/
   `${cdsViews.length} CDS view(s), ${tableTypes.length} table type(s), ${classes.length} class(es) ` +
   `(${testClassCount} test class(es)), ${interfaces.length} interface(s), ${programs.length} program(s), ` +
   `${functionGroups.length} function group(s), ${testData.length} test data set(s), ` +
-  `${authChecks.length} authorization check(s) from ${sourceDir}/` +
+  `${authChecks.length} authorization check(s), ${components.elements.length} component(s), ` +
+  `${messageModel.catalog.length} message(s), ${findings.length} finding(s) from ${sourceDir}/` +
   (ddicDirs.length ? ` (DDIC lookup: ${ddicDirs.join(", ")})` : "") + ` -> ${outputDir}/index.html` +
   (markdownFile ? `, ${toPosix(markdownFile)}` : ""));
 
@@ -1525,11 +1541,7 @@ function collectTestCases() {
   // one entry per test method: what it calls of the code under test, why (ABAP Doc of the test
   // method or the comment it starts with), how (test doubles, fixture, test data, assertions,
   // expected exception) and a short description from its name
-  const messages = new Map(); // message class -> number -> text
-  for (const obj of reg.getObjects()) {
-    if (obj.getType() !== "MSAG") continue;
-    messages.set(obj.getName().toUpperCase(), new Map(safe(() => obj.getMessages(), []).map((m) => [m.getNumber(), m.getMessage()])));
-  }
+  const messages = messageTexts;
   const result = [];
   const raw = new Map();
   const lines = (file) => {
@@ -1622,6 +1634,692 @@ function collectTestCases() {
     }
   }
   return result;
+}
+
+// ---------------------------------------------------------------------------------------------
+// architecture: messages, call graph, CRUD matrix, components (C4 level 3), findings
+// ---------------------------------------------------------------------------------------------
+
+function collectMessageTexts() {
+  // message class -> number -> text, of the message classes in src and the DDIC folders
+  const map = new Map();
+  for (const obj of reg.getObjects()) {
+    if (obj.getType() !== "MSAG") continue;
+    map.set(obj.getName().toUpperCase(), new Map(safe(() => obj.getMessages(), []).map((m) => [m.getNumber(), m.getMessage()])));
+  }
+  return map;
+}
+
+function collectAccessControlledEntities() {
+  // CDS entities a CDS access control (DCLS) grants SELECT on, with or without PFCG_AUTH
+  const set = new Set();
+  for (const obj of reg.getObjects()) {
+    if (obj.getType() !== "DCLS") continue;
+    for (const f of obj.getFiles()) for (const m of f.getRaw().matchAll(/grant\s+select\s+on\s+([\w/]+)/gi)) set.add(m[1].toUpperCase());
+  }
+  return set;
+}
+
+// node of the call graph a statement belongs to: "<class id>|<method>" ("ZCL_X|zif_y~read" for an
+// interface method), "<FUGR|PROG> <name>|function:<fm>" / "|form:<form>", or "PROG <name>|main"
+function nodeOf(it) {
+  if (it.classId) return it.method ? it.classId + "|" + it.method.toLowerCase() : "";
+  const obj = it.obj.getType() + " " + it.obj.getName().toUpperCase();
+  if (it.unit && it.unitName) return obj + "|" + it.unit + ":" + it.unitName.toLowerCase();
+  return it.obj.getType() === "PROG" ? obj + "|main" : "";
+}
+
+function collectTryContext() {
+  // code index -> exception classes caught around the statement: it sits in the body of a TRY
+  // (before its first CATCH/CLEANUP) whose CATCH names them
+  const caught = new Map();
+  const stack = [];
+  let scope = "";
+  code.forEach((it, i) => {
+    const key = it.file.getFilename() + "|" + it.classId + "|" + it.method + "|" + it.unitName;
+    if (key !== scope) { stack.length = 0; scope = key; }
+    const s = it.code;
+    if (/^TRY$/i.test(s)) { stack.push({ body: [], classes: new Set(), inBody: true }); return; }
+    const top = stack[stack.length - 1];
+    const c = s.match(/^CATCH (?:BEFORE UNWIND )?(.+?)(?: INTO .*)?$/i);
+    if (top && c) { top.inBody = false; for (const n of c[1].split(/\s+/)) top.classes.add(n.toUpperCase()); return; }
+    if (top && /^CLEANUP\b/i.test(s)) { top.inBody = false; return; }
+    if (/^ENDTRY$/i.test(s)) {
+      const b = stack.pop();
+      if (b) for (const j of b.body) {
+        if (!caught.has(j)) caught.set(j, new Set());
+        for (const n of b.classes) caught.get(j).add(n);
+      }
+      return;
+    }
+    for (const b of stack) if (b.inBody) b.body.push(i);
+  });
+  return caught;
+}
+
+function isCaught(exceptionId, caught) {
+  // an exception class is caught by CATCH of itself, one of its superclasses or CX_ROOT
+  if (!caught || !caught.length) return false;
+  const set = new Set(caught);
+  if (set.has("CX_ROOT")) return true;
+  let o = ooById.get(exceptionId);
+  let name = o ? o.name.toUpperCase() : String(exceptionId).toUpperCase();
+  for (let depth = 0; name && depth < 10; depth++) {
+    if (set.has(name)) return true;
+    if (!o) return false;
+    const sup = o.superClass;
+    o = sup ? findOO(sup, o.owner) : undefined;
+    name = o ? o.name.toUpperCase() : sup;
+  }
+  return false;
+}
+
+function collectCallGraph() {
+  // which method, function module or FORM calls which, within the modeled production code:
+  // own methods (also through aliases and intf~meth), methods of attributes typed with a class or
+  // interface of the model (an interface call reaches every production class implementing it),
+  // static calls class=>method( ), CALL FUNCTION and PERFORM. Local variables are not followed.
+  // Each edge keeps the exception classes caught around the call (TRY ... CATCH), or null.
+  const edges = new Map();
+  const tries = tryContext;
+  let caughtHere = null;
+  const add = (from, to) => {
+    if (!from || !to || from === to) return;
+    if (!edges.has(from)) edges.set(from, new Map());
+    const targets = edges.get(from);
+    if (!targets.has(to)) { targets.set(to, caughtHere); return; }
+    const prev = targets.get(to);
+    // two calls: only what both catch is caught
+    targets.set(to, prev && caughtHere ? prev.filter((x) => caughtHere.includes(x)) : null);
+  };
+  const implemented = new Map(); // class id -> method names with an implementation
+  for (const it of code) {
+    if (!it.classId || !it.method) continue;
+    if (!implemented.has(it.classId)) implemented.set(it.classId, new Set());
+    implemented.get(it.classId).add(it.method.toLowerCase());
+  }
+  const methodNode = (c, name) => {
+    let n = String(name).toLowerCase();
+    const alias = c.aliases.find((a) => a.name.toLowerCase() === n);
+    if (alias) n = alias.component.toLowerCase();
+    return implemented.get(c.id)?.has(n) ? c.id + "|" + n : "";
+  };
+  const targetsOf = (o, name) => {
+    if (!o) return [];
+    if (o.kind === "class") return [methodNode(o, name)].filter(Boolean);
+    return classes.filter((c) => !c.forTesting && c.interfaces.includes(o.name.toUpperCase()) && (o.global || c.owner === o.owner))
+      .map((c) => methodNode(c, o.name + "~" + name)).filter(Boolean);
+  };
+  code.forEach((it, index) => {
+    if (it.test) return;
+    const from = nodeOf(it);
+    if (!from) return;
+    caughtHere = tries.has(index) ? [...tries.get(index)].sort() : null;
+    const c = it.classId ? ooById.get(it.classId) : undefined;
+    const s = it.code;
+    if (c) {
+      for (const m of s.matchAll(/(?:^|[^\w~>=-])(?:me->)?([a-z_]\w*(?:~\w+)?)\(/gi)) add(from, methodNode(c, m[1]));
+      for (const m of s.matchAll(/(?:^|[^\w>-])(?:me->)?(\w+)->(\w+(?:~\w+)?)\(/gi)) {
+        const a = c.attributes.find((x) => x.name.toLowerCase() === m[1].toLowerCase());
+        if (a) for (const t of targetsOf(findOO(a.type, c.owner), m[2])) add(from, t);
+      }
+    }
+    for (const m of s.matchAll(/(?:^|[^\w>-])([\w/]+)=>(\w+(?:~\w+)?)\(/gi)) {
+      const o = findOO(m[1], it.obj.getName());
+      if (o && !o.forTesting) for (const t of targetsOf(o, m[2])) add(from, t);
+    }
+    const fm = s.match(/^CALL FUNCTION '([^']+)'/i);
+    if (fm) {
+      const g = functionGroups.find((f) => f.modules.some((x) => x.name.toUpperCase() === fm[1].toUpperCase()));
+      if (g) add(from, "FUGR " + g.name.toUpperCase() + "|function:" + fm[1].toLowerCase());
+    }
+    const pf = s.match(/^PERFORM (\w+)/i);
+    if (pf && !c) add(from, it.obj.getType() + " " + it.obj.getName().toUpperCase() + "|form:" + pf[1].toLowerCase());
+  });
+  return edges;
+}
+
+function collectRaiseSites() {
+  // where production code raises a T100 message: MESSAGE e001(zcl) (also in RAISE EXCEPTION ...
+  // MESSAGE), MESSAGE ID 'ZCL' TYPE 'E' NUMBER '001', and the T100 constants of exception classes
+  // (textid = zcx_x=>not_found, with msgid/msgno taken from CONSTANTS BEGIN OF not_found)
+  const t100 = new Map(); // class id -> constant -> { msgClass, no }
+  let current;
+  for (const it of code) {
+    if (!it.classId) continue;
+    const begin = it.code.match(/^CONSTANTS:? BEGIN OF (\w+)/i);
+    if (begin) { current = { classId: it.classId, name: begin[1].toUpperCase(), msgClass: "", no: "" }; continue; }
+    if (!current || current.classId !== it.classId) continue;
+    const id = it.code.match(/^CONSTANTS:? msgid TYPE [\w/]+ VALUE '([^']+)'/i);
+    const no = it.code.match(/^CONSTANTS:? msgno TYPE [\w/]+ VALUE '(\d+)'/i);
+    if (id) current.msgClass = id[1].toUpperCase();
+    if (no) current.no = no[1].padStart(3, "0");
+    if (/^CONSTANTS:? END OF\b/i.test(it.code)) {
+      if (current.msgClass && current.no) {
+        if (!t100.has(current.classId)) t100.set(current.classId, new Map());
+        t100.get(current.classId).set(current.name, { msgClass: current.msgClass, no: current.no });
+      }
+      current = undefined;
+    }
+  }
+  const sites = [];
+  for (const [index, it] of code.entries()) {
+    if (it.test) continue;
+    const s = it.code;
+    const found = [];
+    for (const m of s.matchAll(/\bMESSAGE ([EIWSAX])(\d{3})\s*\(\s*([\w/]+)\s*\)/gi)) {
+      found.push({ msgClass: m[3].toUpperCase(), no: m[2], type: m[1].toUpperCase(), kind: "MESSAGE" });
+    }
+    for (const m of s.matchAll(/\bMESSAGE ID '([^']+)' TYPE '?([EIWSAX])'? NUMBER '?(\d{1,3})'?/gi)) {
+      found.push({ msgClass: m[1].toUpperCase(), no: m[3].padStart(3, "0"), type: m[2].toUpperCase(), kind: "MESSAGE ID" });
+    }
+    if (/^RAISE\b|\btextid\s*=|\bNEW [\w/]*CX_/i.test(s)) {
+      for (const m of s.matchAll(/([\w/]+)=>(\w+)\b(?!\()/g)) {
+        const o = findOO(m[1], it.obj.getName());
+        const k = o && t100.get(o.id)?.get(m[2].toUpperCase());
+        if (k) found.push({ ...k, type: "E", kind: "textid " + o.name.toLowerCase() + "=>" + m[2].toLowerCase() });
+      }
+    }
+    if (!found.length) continue;
+    const raised = s.match(/^RAISE (?:RESUMABLE )?EXCEPTION (?:TYPE |NEW )?([\w/]+)/i)?.[1];
+    const exception = raised ? findOO(raised, it.obj.getName()) : undefined;
+    // raised inside a TRY of the same method that catches it: does not leave the method
+    const handled = !!exception && isCaught(exception.id, [...(tryContext.get(index) || [])]);
+    for (const f of found) sites.push({ ...f, exception: exception ? exception.id : "", handled, node: nodeOf(it), ...place(it) });
+  }
+  return sites;
+}
+
+function collectMessages() {
+  // the T100 messages of the project with where they are raised, which public methods can reach
+  // them through the call graph, and which tests expect them; plus one row per public method
+  // (methods of global interfaces, public methods of global classes, function modules)
+  const sitesByNode = new Map();
+  raiseSites.forEach((s, i) => {
+    if (!sitesByNode.has(s.node)) sitesByNode.set(s.node, []);
+    sitesByNode.get(s.node).push(i);
+  });
+  // raise sites a method reaches; an exception caught on the way (TRY ... CATCH around a call) stops there
+  const reach = (starts) => {
+    const seen = new Set();
+    const out = new Set();
+    const stack = starts.map((n) => [n, []]);
+    while (stack.length) {
+      const [n, caught] = stack.pop();
+      const k = n + "#" + caught.join(",");
+      if (seen.has(k)) continue;
+      seen.add(k);
+      for (const i of sitesByNode.get(n) || []) {
+        const s = raiseSites[i];
+        if (!s.handled && !(s.exception && isCaught(s.exception, caught))) out.add(i);
+      }
+      for (const [t, c] of callGraph.get(n) || []) stack.push([t, c ? [...new Set([...caught, ...c])].sort() : caught]);
+    }
+    return out;
+  };
+  const isException = (c) => (c.concepts || []).some((x) => x.id === "exception");
+  const apis = [];
+  for (const i of interfaces) {
+    if (!i.global || i.forTesting) continue;
+    const impls = classes.filter((c) => !c.forTesting && c.interfaces.includes(i.name.toUpperCase()));
+    for (const m of i.methods) {
+      apis.push({ key: i.id + "~" + m.name.toLowerCase(), id: i.id, name: i.name, method: m.name.toLowerCase(), kind: "interface", file: m.file, line: m.line,
+        nodes: impls.map((c) => c.id + "|" + i.name.toLowerCase() + "~" + m.name.toLowerCase()) });
+    }
+  }
+  for (const c of classes) {
+    if (!c.global || c.forTesting || isException(c)) continue;
+    for (const m of c.methods) {
+      if (m.visibility !== "public" || m.forTesting || /^(CLASS_)?CONSTRUCTOR$/i.test(m.name)) continue;
+      apis.push({ key: c.id + "~" + m.name.toLowerCase(), id: c.id, name: c.name, method: m.name.toLowerCase(), kind: "class", file: m.file, line: m.line,
+        nodes: [c.id + "|" + m.name.toLowerCase()] });
+    }
+  }
+  for (const g of functionGroups) {
+    for (const fm of g.modules) {
+      apis.push({ key: "FUGR " + g.name.toUpperCase() + "~" + fm.name.toLowerCase(), id: g.name.toUpperCase(), name: g.name, method: fm.name.toLowerCase(),
+        kind: "function module", file: fm.file, line: fm.line || 1, nodes: ["FUGR " + g.name.toUpperCase() + "|function:" + fm.name.toLowerCase()] });
+    }
+  }
+
+  const catalog = new Map();
+  const entry = (cls, no) => {
+    const k = cls + " " + no;
+    if (!catalog.has(k)) {
+      const texts = messageTexts.get(cls);
+      catalog.set(k, { key: k, msgClass: cls, no, text: texts?.get(no) ?? "", defined: !!texts?.has(no), raisedAt: [], apis: [], tests: [] });
+    }
+    return catalog.get(k);
+  };
+  for (const [cls, texts] of messageTexts) {
+    const obj = reg.getObject("MSAG", cls);
+    if (obj && isModeled(obj)) for (const no of texts.keys()) entry(cls, no);
+  }
+  raiseSites.forEach((s, i) => entry(s.msgClass, s.no).raisedAt.push(i));
+
+  const apiByKey = new Map(apis.map((a) => [a.key, a]));
+  for (const a of apis) {
+    const direct = new Set(a.nodes);
+    const cells = new Map();
+    for (const i of reach(a.nodes)) {
+      const s = raiseSites[i];
+      const k = s.msgClass + " " + s.no;
+      if (!cells.has(k)) cells.set(k, { key: k, direct: false, tests: [] });
+      if (direct.has(s.node)) cells.get(k).direct = true;
+    }
+    a.messages = [...cells.values()];
+    a.tests = [];
+    for (const k of cells.keys()) catalog.get(k).apis.push(a.key);
+  }
+  // a test calls these public methods (directly, through an alias or through the interface)
+  const apiKeyOf = (id, method) => {
+    const o = ooById.get(id);
+    let m = String(method).toLowerCase();
+    if (o && o.kind === "class") {
+      const alias = o.aliases.find((x) => x.name.toLowerCase() === m);
+      if (alias) m = alias.component.toLowerCase();
+      if (m.includes("~")) {
+        const [intf, meth] = m.split("~");
+        const io = findOO(intf, o.owner);
+        if (io) return io.id + "~" + meth;
+      }
+    }
+    return id + "~" + m;
+  };
+  const msagNames = [...catalog.values()].map((e) => e.msgClass);
+  const onlyClass = new Set(msagNames).size === 1 ? msagNames[0] : "";
+  const fmKey = new Map(functionGroups.flatMap((g) => g.modules.map((fm) => [fm.name.toUpperCase(), "FUGR " + g.name.toUpperCase() + "~" + fm.name.toLowerCase()])));
+  for (const t of testCases) {
+    const fms = code.filter((it) => it.classId === t.classId && it.method.toUpperCase() === t.method.toUpperCase())
+      .map((it) => it.code.match(/^CALL FUNCTION '([^']+)'/i)?.[1]?.toUpperCase()).filter((n) => n && fmKey.has(n)).map((n) => fmKey.get(n));
+    const called = [...new Set([...t.what.flatMap((w) => w.methods.map((m) => apiKeyOf(w.id, m))), ...fms])].map((k) => apiByKey.get(k)).filter(Boolean);
+    for (const a of called) if (!a.tests.includes(t.no)) a.tests.push(t.no);
+    for (const m of t.expected?.messages || []) {
+      const e = entry(t.expected.messageClass || onlyClass, m.no);
+      if (!e.tests.includes(t.no)) e.tests.push(t.no);
+      for (const a of called) {
+        // the test expects the message from the methods it calls that can raise it; if the raise
+        // was not found (dynamic message), from every method it calls
+        let cell = a.messages.find((x) => x.key === e.key);
+        if (!cell && e.raisedAt.length) continue;
+        if (!cell) { cell = { key: e.key, direct: false, tests: [], notFound: true }; a.messages.push(cell); }
+        if (!cell.tests.includes(t.no)) cell.tests.push(t.no);
+      }
+    }
+  }
+  const order = (a, b) => a.key.localeCompare(b.key);
+  for (const a of apis) a.messages.sort(order);
+  const list = [...catalog.values()].sort((a, b) => a.msgClass.localeCompare(b.msgClass) || a.no.localeCompare(b.no));
+  for (const e of list) {
+    e.status = e.raisedAt.length ? (e.tests.length ? "raised, tested" : "raised, not tested") : e.tests.length ? "expected, raise not found" : "not used";
+  }
+  return { sites: raiseSites, catalog: list, apis };
+}
+
+function collectCrud() {
+  // CRUD matrix: per class (or program/function group) and table/view, which operations the
+  // production code performs. Reading a view also reads its base tables ("via").
+  const OPS = { SELECT: ["R"], INSERT: ["C"], UPDATE: ["U"], MODIFY: ["C", "U"], DELETE: ["D"] };
+  const sourcesOf = new Map();
+  for (const c of cdsViews) sourcesOf.set(c.name, c.sources.map((s) => s.name));
+  for (const v of views) sourcesOf.set(v.name, v.baseTables);
+  const kindOf = (name) => tables.some((t) => t.name === name) ? "table" : views.some((v) => v.name === name) ? "DDIC view"
+    : cdsViews.some((c) => c.name === name) ? "CDS view" : "";
+  const rows = new Map();
+  const used = new Set();
+  const cellOf = (row, entity) => {
+    used.add(entity);
+    if (!row.cells[entity]) row.cells[entity] = { ops: [], via: [], sites: [] };
+    return row.cells[entity];
+  };
+  for (const u of sqlUsage) {
+    if (u.test) continue;
+    const id = u.classId || u.ownerType + " " + u.owner;
+    if (!rows.has(id)) {
+      const c = ooById.get(u.classId);
+      rows.set(id, {
+        id, classId: u.classId, owner: u.owner, ownerType: u.ownerType,
+        label: c ? (c.local ? c.owner + " › " + c.name : c.name) : u.owner + " (" + (OBJECT_TYPE_TEXT[u.ownerType] || u.ownerType) + ")",
+        cells: {}
+      });
+    }
+    const row = rows.get(id);
+    const cell = cellOf(row, u.table);
+    for (const op of OPS[u.operation] || []) if (!cell.ops.includes(op)) cell.ops.push(op);
+    cell.sites.push({ operation: u.operation, method: u.method, file: u.file, line: u.line });
+    if (u.operation !== "SELECT") continue;
+    const walk = (name, depth) => {
+      for (const s of sourcesOf.get(name) || []) {
+        if (!kindOf(s) || depth > 5) continue;
+        const c2 = cellOf(row, s);
+        if (!c2.via.includes(u.table)) c2.via.push(u.table);
+        walk(s, depth + 1);
+      }
+    };
+    walk(u.table, 0);
+  }
+  const rank = { table: 0, "DDIC view": 1, "CDS view": 2 };
+  const entities = [...used].map((name) => ({
+    name, kind: kindOf(name), accessControl: dclEntities.has(name), sources: sourcesOf.get(name) || [],
+    description: (tables.find((t) => t.name === name) || views.find((v) => v.name === name) || cdsViews.find((c) => c.name === name))?.description || ""
+  })).sort((a, b) => rank[a.kind] - rank[b.kind] || a.name.localeCompare(b.name));
+  const letters = ["C", "R", "U", "D"];
+  const list = [...rows.values()].sort((a, b) => a.label.localeCompare(b.label));
+  for (const r of list) for (const c of Object.values(r.cells)) c.ops.sort((x, y) => letters.indexOf(x) - letters.indexOf(y));
+  return { entities, rows: list };
+}
+
+function collectComponents() {
+  // C4 level 3 (components) derived from the code: global interfaces and classes, local interfaces
+  // merged with their local implementations, programs and function groups, database tables and
+  // views, and authorization objects; grouped by folder. Test classes are left out.
+  const elements = [];
+  const byKey = new Map();
+  const relations = new Map();
+  const folderOf = (file) => {
+    const rel = filePaths.get(file) || "";
+    return rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+  };
+  const boundaries = new Map();
+  const boundaryOf = (folder) => {
+    if (!boundaries.has(folder)) {
+      boundaries.set(folder, { alias: "b" + (boundaries.size + 1), folder, label: (folder || toPosix(sourceDir)) + (packages[folder] ? " · " + packages[folder] : "") });
+    }
+    return boundaries.get(folder).alias;
+  };
+  const sentence = (s) => {
+    const t = String(s || "").replace(/\s+/g, " ").trim();
+    const m = t.match(/^(.{20,}?[.!?])\s/);
+    const r = m ? m[1] : t;
+    return r.length > 110 ? r.slice(0, 107) + "..." : r;
+  };
+  const conceptText = (c) => (c.concepts || []).map((x) => CONCEPTS.find((d) => d.id === x.id))
+    .filter((d) => d && d.cat !== "test" && !["sql", "authcheck", "exception"].includes(d.id)).map((d) => d.short);
+  const add = (keys, e) => {
+    const el = { alias: "e" + (elements.length + 1), local: false, external: false, ...e };
+    elements.push(el);
+    for (const k of keys) byKey.set(k, el);
+    return el;
+  };
+  const isException = (c) => (c.concepts || []).some((x) => x.id === "exception");
+  const production = [...interfaces, ...classes].filter((c) => !c.forTesting);
+
+  // short text of the object (class description in the XML), else the first sentence of its ABAP Doc
+  const shortText = (name, fallback) => objects.find((o) => o.name === String(name).toUpperCase() && o.description)?.description || sentence(fallback);
+  for (const c of production.filter((x) => x.global)) {
+    const technology = c.kind === "interface" ? "ABAP interface" : isException(c) ? "Exception class" : c.behaviorDefinition ? "RAP behavior pool" : "ABAP class";
+    add(["OO " + c.id], {
+      kind: "component", type: c.kind === "interface" ? "interface" : isException(c) ? "exception" : "class", name: c.name.toUpperCase(),
+      technology: [technology, ...conceptText(c)].join(" · "), description: shortText(c.name, c.description), boundary: boundaryOf(folderOf(c.file)),
+      objects: [c.id], target: { type: "oo", id: c.id }, file: c.file, line: c.line
+    });
+  }
+  // local interfaces with the local classes of the same object that implement them form one component
+  const merged = new Set();
+  for (const i of production.filter((x) => x.local && x.kind === "interface")) {
+    const impls = production.filter((c) => c.local && c.kind === "class" && c.owner === i.owner && c.interfaces.includes(i.name.toUpperCase()));
+    impls.forEach((c) => merged.add(c.id));
+    const all = [i, ...impls];
+    add(all.map((c) => "OO " + c.id), {
+      kind: "component", type: "local", local: true, name: [i.name, ...impls.map((c) => c.name)].join(" / "),
+      technology: ["local in " + i.owner, ...new Set(all.flatMap(conceptText))].join(" · "),
+      description: sentence(i.description || impls.map((c) => c.description).find(Boolean)), boundary: boundaryOf(folderOf(i.file)),
+      objects: all.map((c) => c.id), target: { type: "oo", id: i.id }, file: i.file, line: i.line
+    });
+  }
+  for (const c of production.filter((x) => x.local && x.kind === "class" && !merged.has(x.id))) {
+    add(["OO " + c.id], {
+      kind: "component", type: "local", local: true, name: c.name, technology: ["local in " + c.owner, ...conceptText(c)].join(" · "),
+      description: sentence(c.description), boundary: boundaryOf(folderOf(c.file)), objects: [c.id], target: { type: "oo", id: c.id }, file: c.file, line: c.line
+    });
+  }
+  for (const [type, list] of [["FUGR", functionGroups], ["PROG", programs.filter((p) => p.kind !== "include")]]) {
+    for (const p of list) {
+      add(["PROC " + type + " " + p.name.toUpperCase()], {
+        kind: "component", type: type === "FUGR" ? "function group" : "program", name: p.name.toUpperCase(),
+        technology: type === "FUGR" ? "Function group · " + p.modules.length + " function module" + (p.modules.length === 1 ? "" : "s") : "Program",
+        description: sentence(p.description), boundary: boundaryOf(folderOf(p.file)), objects: [p.name.toUpperCase()],
+        target: { type: "proc", objectType: type, id: p.name.toUpperCase() }, file: p.file, line: 1
+      });
+    }
+  }
+  const ddic = [
+    ...tables.filter((t) => t.tabclass !== "INTTAB" && t.tabclass !== "APPEND").map((t) => [t, "Table"]),
+    ...views.map((v) => [v, "DDIC view"]),
+    ...cdsViews.map((c) => [c, "CDS " + (c.sourceTypeText || "view")])
+  ];
+  for (const [t, kind] of ddic) {
+    add(["DDIC " + t.name], {
+      kind: "db", type: "ddic", name: t.displayName || t.name, technology: kind + (dclEntities.has(t.name) ? " · access control" : ""),
+      description: sentence(t.description), boundary: boundaryOf(folderOf(t.file)), objects: [t.name], target: { type: "ddic", id: t.name }, file: t.file, line: 1
+    });
+  }
+  const authNames = [...new Set([...authChecks.filter((a) => !a.test && !a.dynamic).map((a) => a.object), ...authObjects.filter((a) => a.project).map((a) => a.name)])].sort();
+  for (const n of authNames) {
+    const def = authObjects.find((a) => a.name === n);
+    const project = !!def?.project;
+    add(["AUTH " + n], {
+      kind: "auth", type: "authorization object", name: n, external: !project,
+      technology: "Authorization object" + (def?.fields.length ? " · " + def.fields.join(", ") : ""), description: sentence(def?.text || ""),
+      boundary: project ? boundaryOf(folderOf(def.file)) : "", objects: [n], target: { type: "auth", id: n }, file: project ? def.file : "", line: 1
+    });
+  }
+
+  const rel = (from, to, label) => {
+    if (!from || !to || from === to) return;
+    const k = from.alias + ">" + to.alias;
+    if (!relations.has(k)) relations.set(k, { from: from.alias, to: to.alias, labels: [] });
+    if (!relations.get(k).labels.includes(label)) relations.get(k).labels.push(label);
+  };
+  const ooEl = (id) => byKey.get("OO " + id);
+  const nodeEl = (node) => {
+    const [owner] = String(node).split("|");
+    return ooEl(owner) || byKey.get("PROC " + owner);
+  };
+  for (const c of production) {
+    const from = ooEl(c.id);
+    for (const i of c.interfaces) { const o = findOO(i, c.owner); if (o) rel(from, ooEl(o.id), "implements"); }
+    if (c.superClass) { const o = findOO(c.superClass, c.owner); if (o) rel(from, ooEl(o.id), "inherits from"); }
+    for (const a of c.attributes) { const o = findOO(String(a.type).replace(/^TABLE OF /i, ""), c.owner); if (o && !o.forTesting) rel(from, ooEl(o.id), "uses"); }
+    for (const r of new Set(c.methods.flatMap((m) => m.raising))) { const o = findOO(r, c.owner); if (o) rel(from, ooEl(o.id), "raises"); }
+  }
+  for (const [fromNode, targets] of callGraph) for (const t of targets.keys()) rel(nodeEl(fromNode), nodeEl(t), "uses");
+  for (const s of raiseSites) if (s.exception) rel(nodeEl(s.node), ooEl(s.exception), "raises");
+  const sqlOps = new Map();
+  for (const u of sqlUsage) {
+    if (u.test) continue;
+    const from = u.classId ? ooEl(u.classId) : byKey.get("PROC " + u.ownerType + " " + u.owner.toUpperCase());
+    const to = byKey.get("DDIC " + u.table);
+    if (!from || !to) continue;
+    const k = from.alias + ">" + to.alias;
+    if (!sqlOps.has(k)) sqlOps.set(k, { from, to, ops: new Set() });
+    sqlOps.get(k).ops.add(u.operation);
+  }
+  const opOrder = ["SELECT", "INSERT", "UPDATE", "MODIFY", "DELETE"];
+  for (const { from, to, ops } of sqlOps.values()) rel(from, to, opOrder.filter((o) => ops.has(o)).join("/"));
+  for (const c of cdsViews) for (const s of c.sources) rel(byKey.get("DDIC " + c.name), byKey.get("DDIC " + s.name), "selects from");
+  for (const v of views) for (const b of v.baseTables) rel(byKey.get("DDIC " + v.name), byKey.get("DDIC " + b), "selects from");
+  for (const a of authChecks) {
+    if (a.test || a.dynamic) continue;
+    const to = byKey.get("AUTH " + a.object);
+    if (a.ownerType === "DCLS") {
+      for (const e of a.method.split(", ")) rel(byKey.get("DDIC " + e.toUpperCase()), to, "access control");
+      continue;
+    }
+    const actvt = a.fields.filter((f) => f.id === "ACTVT" && f.literal).map((f) => f.value);
+    const from = a.classId ? ooEl(a.classId) : byKey.get("PROC " + a.ownerType + " " + a.owner.toUpperCase());
+    rel(from, to, "AUTHORITY-CHECK" + (actvt.length ? " " + actvt.join(", ") : ""));
+  }
+  return {
+    boundaries: [...boundaries.values()],
+    elements,
+    relations: [...relations.values()].map((r) => ({ from: r.from, to: r.to, label: r.labels.join(", ") }))
+  };
+}
+
+// Mermaid C4 component diagram text. Also used in the page (inserted with toString()), so it must
+// be self-contained and must not contain backticks or a dollar sign followed by a brace.
+function c4Mermaid(c, opt) {
+  // opt.boundary: only the components of that folder, plus the components of other folders they
+  // have a relation with, drawn outside the folder as neighbours
+  const o = Object.assign({ db: true, local: true, auth: true, perRow: 4, boundary: "" }, opt || {});
+  const q = function (s) { return String(s == null ? "" : s).replace(/["\r\n]+/g, " ").replace(/[<>{}]/g, "").trim(); };
+  const kept = c.elements.filter(function (e) {
+    return (o.db || e.kind !== "db") && (o.local || !e.local) && (o.auth || e.kind !== "auth");
+  });
+  let shown = kept;
+  const neighbour = new Set();
+  if (o.boundary) {
+    const inside = new Set(kept.filter(function (e) { return e.boundary === o.boundary; }).map(function (e) { return e.alias; }));
+    c.relations.forEach(function (r) {
+      if (inside.has(r.from) && !inside.has(r.to)) neighbour.add(r.to);
+      if (inside.has(r.to) && !inside.has(r.from)) neighbour.add(r.from);
+    });
+    shown = kept.filter(function (e) { return inside.has(e.alias) || neighbour.has(e.alias); });
+  }
+  const ids = new Set(shown.map(function (e) { return e.alias; }));
+  const shape = function (e) {
+    const ext = e.external || neighbour.has(e.alias);
+    const fn = (e.kind === "db" ? "ComponentDb" : "Component") + (ext ? "_Ext" : "");
+    const tech = neighbour.has(e.alias) ? q(e.technology) + " · " + q((c.boundaries.find(function (b) { return b.alias === e.boundary; }) || {}).folder || "") : q(e.technology);
+    return fn + "(" + e.alias + ", \"" + q(e.name) + "\", \"" + tech + "\", \"" + q(e.description) + "\")";
+  };
+  const lines = ["C4Component"];
+  c.boundaries.forEach(function (b) {
+    const inside = shown.filter(function (e) { return e.boundary === b.alias && !neighbour.has(e.alias); });
+    if (!inside.length) return;
+    lines.push("Boundary(" + b.alias + ", \"" + q(b.label) + "\", \"package\") {");
+    inside.forEach(function (e) { lines.push("  " + shape(e)); });
+    lines.push("}");
+  });
+  shown.filter(function (e) { return !e.boundary || neighbour.has(e.alias); }).forEach(function (e) { lines.push(shape(e)); });
+  c.relations.forEach(function (r) {
+    if (ids.has(r.from) && ids.has(r.to)) lines.push("Rel(" + r.from + ", " + r.to + ", \"" + q(r.label) + "\")");
+  });
+  lines.push("UpdateLayoutConfig(" + "$" + "c4ShapeInRow=\"" + o.perRow + "\", " + "$" + "c4BoundaryInRow=\"1\")");
+  return lines.join("\n");
+}
+
+function collectFindings() {
+  // things worth a look, detected from the model: hints, not verdicts
+  const out = [];
+  const add = (severity, category, title, detail, items) => {
+    if (!items.length) return;
+    out.push({ severity, category, title, detail, items });
+  };
+  const ooItem = (c, extra) => ({ label: (c.local ? c.owner + " › " : "") + c.name + (extra ? " " + extra : ""), file: c.file, line: c.line, target: { type: "oo", id: c.id } });
+  const pad = Math.max(2, String(testCases.length).length);
+  const tcItem = (t, extra) => ({ label: "T" + String(t.no).padStart(pad, "0") + " " + t.className + "->" + t.method + (extra ? " " + extra : ""), file: t.file, line: t.line, target: { type: "tc", id: t.no } });
+  const siteText = (i) => { const s = raiseSites[i]; return (s.className ? s.className + "->" : s.owner + " ") + s.method; };
+  const msgItem = (e, extra) => {
+    const s = raiseSites[e.raisedAt[0]];
+    return { label: e.msgClass + " " + e.no + (e.text ? " “" + e.text + "”" : "") + (extra ? " · " + extra : ""), file: s?.file || "", line: s?.line || 0, target: { type: "msg", id: e.key } };
+  };
+  const isException = (c) => (c.concepts || []).some((x) => x.id === "exception");
+  const isTest = (c) => c.forTesting && c.methods.some((m) => m.forTesting);
+  const production = [...interfaces, ...classes].filter((c) => !c.forTesting);
+
+  // tests
+  add("warning", "Tests", "Global classes without a test class",
+    "No test class tests these classes (test include of the class, \"! @testing, class under test attribute or NEW of the class).",
+    production.filter((c) => c.kind === "class" && c.global && !isException(c) && !c.testedBy.length).map((c) => ooItem(c)));
+  add("warning", "Tests", "Public methods that no test calls",
+    "Methods of global interfaces, public methods of global classes and function modules that no test method calls (directly, through an alias or through the interface). What they promise is not specified by a test.",
+    messageModel.apis.filter((a) => !a.tests.length).map((a) => ({ label: a.name.toLowerCase() + (a.kind === "class" ? "=>" : a.kind === "interface" ? "~" : " ") + a.method, file: a.file, line: a.line, target: a.kind === "function module" ? { type: "proc", objectType: "FUGR", id: a.id } : { type: "oo", id: a.id } })));
+  add("info", "Tests", "Messages raised but not expected by any test",
+    "The code raises these messages, but no test catches the exception and checks the message number. The error case is not specified by a test.",
+    messageModel.catalog.filter((e) => e.raisedAt.length && !e.tests.length).map((e) => msgItem(e, "raised in " + [...new Set(e.raisedAt.map(siteText))].join(", "))));
+  const bodyOf = (t) => code.filter((it) => it.classId === t.classId && it.method.toUpperCase() === t.method.toUpperCase());
+  add("warning", "Tests", "Test methods without a check",
+    "No assertion (cl_abap_unit_assert, cl_aunit_assert or an assert helper) and no expected exception: the test fails only on a runtime error.",
+    testCases.filter((t) => !t.assertions && !t.expected && !bodyOf(t).some((it) => /assert\w*\(|=>fail\(/i.test(it.code))).map((t) => tcItem(t)));
+  add("info", "Tests", "Test classes without RISK LEVEL or DURATION",
+    "Without both additions the system defaults apply, so the test may run differently from system to system. ATC reports it, too.",
+    classes.filter((c) => isTest(c) && (!c.riskLevel || !c.duration)).map((c) => ooItem(c, "(" + [c.riskLevel ? "" : "no RISK LEVEL", c.duration ? "" : "no DURATION"].filter(Boolean).join(", ") + ")")));
+  const providers = classes.filter((c) => c.forTesting && !isTest(c) && (c.concepts || []).some((x) => x.id === "tdprovider"));
+  const signature = (m) => m.params.map((p) => p.direction + ":" + String(p.type).toUpperCase()).sort().join(",");
+  const similar = (a, b) => a === b || b.startsWith(a + "_") || a.startsWith(b + "_");
+  const duplicates = [];
+  for (const c of classes.filter(isTest)) {
+    for (const m of c.methods.filter((x) => !x.forTesting && x.params.length && !/^(CLASS_)?(SETUP|TEARDOWN)$/i.test(x.name))) {
+      for (const p of providers) {
+        if (p.id === c.id) continue;
+        const twin = p.methods.find((x) => x.visibility === "public" && similar(x.name.toLowerCase(), m.name.toLowerCase()) && signature(x) === signature(m));
+        if (twin) duplicates.push({ label: c.name + "->" + m.name.toLowerCase() + " ≈ " + p.name.toLowerCase() + "=>" + twin.name.toLowerCase(), file: m.file, line: m.line, target: { type: "oo", id: c.id } });
+      }
+    }
+  }
+  add("info", "Tests", "Test helpers that duplicate a test data provider",
+    "A helper method of a test class has the same signature and a similar name as a method of a test data class. Calling the test data class keeps the test data in one place.",
+    duplicates);
+
+  // security
+  const displayOnly = new Set(["03", "08"]);
+  const owners = new Map();
+  for (const u of sqlUsage) {
+    if (u.test || u.operation === "SELECT") continue;
+    const k = u.ownerType + " " + u.owner;
+    if (!owners.has(k)) owners.set(k, { owner: u.owner, ownerType: u.ownerType, writes: new Map(), first: u });
+    const w = owners.get(k).writes;
+    if (!w.has(u.table)) w.set(u.table, new Set());
+    w.get(u.table).add(u.operation);
+  }
+  const writeText = (w) => {
+    const list = [...w.writes].map(([t, ops]) => t + " (" + [...ops].join("/") + ")");
+    return list.slice(0, 4).join(", ") + (list.length > 4 ? " and " + (list.length - 4) + " more" : "");
+  };
+  const unchecked = [];
+  const displayChecked = [];
+  for (const w of owners.values()) {
+    const checks = authChecks.filter((a) => !a.test && a.kind === "AUTHORITY-CHECK" && a.owner === w.owner && a.ownerType === w.ownerType);
+    const item = { label: w.owner + " writes " + writeText(w), file: w.first.file, line: w.first.line, target: w.first.classId ? { type: "oo", id: w.first.classId } : { type: "proc", objectType: w.ownerType, id: w.owner } };
+    if (!checks.length) { unchecked.push(item); continue; }
+    const actvt = checks.flatMap((a) => a.fields.filter((f) => f.id === "ACTVT" && f.literal).map((f) => f.value));
+    if (actvt.length && actvt.every((v) => displayOnly.has(v))) {
+      item.label += " · checked: " + [...new Set(checks.map((a) => a.object + " ACTVT " + a.fields.filter((f) => f.id === "ACTVT").map((f) => f.value).join("/")))].join(", ");
+      displayChecked.push(item);
+    }
+  }
+  add("warning", "Security", "Writes guarded by a display authorization only",
+    "The object writes to the database, but its AUTHORITY-CHECKs only check display activities (ACTVT 03/08). Check that the caller checks the authorization to change, or that this is intended.",
+    displayChecked);
+  add("info", "Security", "Writes without an AUTHORITY-CHECK in the same object",
+    "The object writes to the database and contains no AUTHORITY-CHECK. That is fine if the caller (or a RAP authorization handler) checks it; otherwise the write is not protected.",
+    unchecked);
+  const cdsRaw = (name) => {
+    const c = cdsViews.find((x) => x.name === name);
+    const f = c && reg.getObjects().flatMap((o) => o.getFiles()).find((x) => x.getFilename() === c.file);
+    return f ? f.getRaw() : "";
+  };
+  const readCds = [...new Set(sqlUsage.filter((u) => !u.test && u.operation === "SELECT" && cdsViews.some((c) => c.name === u.table)).map((u) => u.table))];
+  add("info", "Security", "CDS views read without an access control",
+    "Production code reads these CDS views, no CDS access control (DCLS) grants SELECT on them and they are not annotated with @AccessControl.authorizationCheck: #NOT_REQUIRED or #NOT_ALLOWED.",
+    readCds.filter((n) => !dclEntities.has(n) && !/authorizationCheck\s*:\s*#NOT_(REQUIRED|ALLOWED)/i.test(cdsRaw(n)))
+      .map((n) => { const c = cdsViews.find((x) => x.name === n); return { label: c.displayName, file: c.file, line: 1, target: { type: "ddic", id: n } }; }));
+
+  // maintainability
+  add("info", "Maintainability", "DDIC-based CDS views",
+    "DEFINE VIEW with @AbapCatalog.sqlViewName creates an additional DDIC view and is obsolete since CDS view entities (DEFINE VIEW ENTITY, ABAP 7.55). ADT can migrate them.",
+    cdsViews.filter((c) => c.sourceType === "V" || (!c.sourceType && c.sqlViewName)).map((c) => ({ label: c.displayName + " (SQL view " + c.sqlViewName + ")", file: c.file, line: 1, target: { type: "ddic", id: c.name } })));
+  add("info", "Maintainability", "Messages that are neither raised nor expected",
+    "Messages of the project's message classes that no statement in src raises and no test expects. They may be used outside src or dynamically, otherwise they can go.",
+    messageModel.catalog.filter((e) => e.defined && !e.raisedAt.length && !e.tests.length).map((e) => msgItem(e)));
+  add("info", "Maintainability", "Tests expect messages the code does not raise",
+    "A test expects these messages, but no raise was found (MESSAGE eNNN(class), MESSAGE ID ... NUMBER, or a T100 constant of an exception class). The message may be raised dynamically, or the test is outdated.",
+    messageModel.catalog.filter((e) => e.tests.length && !e.raisedAt.length).map((e) => ({ ...msgItem(e, "expected by " + e.tests.map((n) => "T" + String(n).padStart(pad, "0")).join(", ")), target: { type: "msg", id: e.key } })));
+
+  // documentation
+  add("info", "Documentation", "Global classes and interfaces without ABAP Doc",
+    "No ABAP Doc comment (\"!) above the definition, so the overview cannot say what the class is for.",
+    production.filter((c) => c.global && !c.description).map((c) => ooItem(c)));
+  add("info", "Documentation", "Test methods without a why",
+    "No ABAP Doc above the test method and no comment in its first line. The Tests tab then shows only the expected outcome, not the reason for the test.",
+    testCases.filter((t) => !t.why).map((t) => tcItem(t)));
+
+  const rank = { warning: 0, info: 1 };
+  const cats = ["Security", "Tests", "Maintainability", "Documentation"];
+  return out.sort((a, b) => rank[a.severity] - rank[b.severity] || cats.indexOf(a.category) - cats.indexOf(b.category))
+    .map((f, i) => ({ id: "F" + String(i + 1).padStart(2, "0"), ...f }));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1981,6 +2679,76 @@ function markdown(m, dir, withDate = true) {
       cell(a.activities.map((x) => x + (m.actvt[x] ? " " + m.actvt[x] : "")).join(", "))
     ])));
   }
+
+  // architecture: components, CRUD matrix, messages, findings
+  const c4 = m.components;
+  out.push(`## Components (C4 level 3, ${c4.elements.length})`, "");
+  if (c4.elements.length) {
+    out.push("Derived from the code: global classes and interfaces, local interfaces with their local implementations, " +
+      "programs and function groups, tables and views, and authorization objects, grouped by folder. Test classes are left out.", "");
+    if (c4.elements.length <= 60 || c4.boundaries.length < 2) out.push("```mermaid", c4Mermaid(c4), "```", "");
+    else {
+      // too large for one readable diagram: one per folder, with the components of other folders it relates to
+      for (const b of c4.boundaries) {
+        if (!c4.elements.some((e) => e.boundary === b.alias)) continue;
+        out.push(`### ${cell(b.label)}`, "", "```mermaid", c4Mermaid(c4, { boundary: b.alias }), "```", "");
+      }
+    }
+    const byAlias = new Map(c4.elements.map((e) => [e.alias, e]));
+    out.push(table(["Component", "Technology", "Folder", "Description", "Relations"], c4.elements.map((e) => [
+      link(e.name, e.file, e.line), cell(e.technology), mono(c4.boundaries.find((b) => b.alias === e.boundary)?.folder || ""), cell(e.description),
+      cell(c4.relations.filter((r) => r.from === e.alias).map((r) => r.label + " → " + (byAlias.get(r.to)?.name || r.to)).join("; "))
+    ])));
+  } else out.push("_none_", "");
+
+  out.push("## CRUD matrix", "");
+  const crudRowLink = (r) => {
+    const c = ooById.get(r.classId);
+    if (c) return link(r.label, c.file, c.line);
+    const p = (r.ownerType === "FUGR" ? m.functionGroups : m.programs).find((x) => x.name.toUpperCase() === String(r.owner).toUpperCase());
+    return link(r.label, p?.file || "", 1);
+  };
+  if (m.crud.rows.length) {
+    out.push("C create (INSERT, MODIFY) · R read (SELECT) · U update (UPDATE, MODIFY) · D delete · r read through a view (CDS data source or view base table) · " +
+      "DCL: the CDS view has an access control · production code only", "");
+    out.push(table(["Class/program", ...m.crud.entities.map((e) => mono(e.name) + " " + (e.kind === "CDS view" ? "CDS" : e.kind === "DDIC view" ? "view" : "table") + (e.accessControl ? " · DCL" : ""))],
+      m.crud.rows.map((r) => [crudRowLink(r), ...m.crud.entities.map((e) => {
+        const x = r.cells[e.name];
+        if (!x) return "";
+        const via = x.via.length && !x.ops.includes("R") ? "r" : "";
+        return [x.ops.join(" "), via].filter(Boolean).join(" ");
+      })])));
+  } else out.push("_none_", "");
+
+  const msg = m.messages;
+  out.push(`## Messages (${msg.catalog.length})`, "");
+  const cols = msg.catalog.filter((e) => e.raisedAt.length || e.tests.length);
+  if (cols.length && msg.apis.length) {
+    out.push("### Public methods × messages × tests", "");
+    out.push("A cell names the tests that expect the message from this method, or _no test_ if the method can raise it (itself or through the methods it calls) and no test expects it.", "");
+    out.push(table(["Method", "Tests calling it", ...cols.map((e) => mono(e.key))], msg.apis.map((a) => [
+      link(a.name.toLowerCase() + (a.kind === "class" ? "=>" : a.kind === "interface" ? "~" : " ") + a.method, a.file, a.line),
+      a.tests.map(tc).join(", ") || "_none_",
+      ...cols.map((e) => { const x = a.messages.find((y) => y.key === e.key); return !x ? "" : x.tests.length ? x.tests.map(tc).join(", ") : "_no test_"; })
+    ])));
+  }
+  if (msg.catalog.length) {
+    const apiLabel = new Map(msg.apis.map((a) => [a.key, a.name.toLowerCase() + (a.kind === "class" ? "=>" : "~") + a.method]));
+    out.push("### Message catalog", "");
+    out.push(table(["Message", "Text", "Status", "Raised in", "Public methods", "Expected by"], msg.catalog.map((e) => [
+      mono(e.key), cell(e.text), cell(e.status),
+      e.raisedAt.map((i) => { const s = msg.sites[i]; return link(where(s), s.file, s.line); }).join("<br>"),
+      cell(e.apis.map((k) => apiLabel.get(k) || k).join(", ")), e.tests.map(tc).join(", ")
+    ])));
+  } else out.push("_none_", "");
+
+  out.push(`## Findings (${m.findings.length})`, "");
+  if (m.findings.length) out.push("Detected from the code: hints to look at, not verdicts.", "");
+  for (const f of m.findings) {
+    out.push(`### ${f.id} · ${f.severity} · ${f.category}: ${cell(f.title)}`, "", cell(f.detail), "");
+    for (const i of f.items) out.push("- " + (i.file ? link(i.label, i.file, i.line) : cell(i.label)));
+    out.push("");
+  }
   return out.join("\n");
 }
 
@@ -2127,6 +2895,18 @@ function page(data) {
   table.data th { text-align: left; color: var(--muted); font-weight: 600; padding: 3px 8px; border-bottom: 1px solid var(--line); }
   table.data td { padding: 3px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
   #diagram g.node, #diagram g.classGroup { cursor: pointer; }
+  #c4 { overflow: auto; min-height: 160px; }
+  #c4 svg { max-width: none !important; height: auto; }
+  .op.via { background: transparent; border: 1px dashed var(--accent); color: var(--accent); font-weight: 600; }
+  table.matrix td.ops { text-align: center; white-space: nowrap; }
+  table.matrix td.ops a { text-decoration: none; }
+  table.matrix.msgs td.cell { text-align: center; white-space: nowrap; font-size: 12px; }
+  table.matrix.msgs th.no { font-family: var(--mono); font-weight: 500; font-size: 12px; padding: 4px 6px; }
+  table.matrix th.sub { font-size: 11px; color: var(--muted); font-weight: 400; text-align: center; white-space: nowrap; }
+  .finding > .head h2 { font-family: inherit; font-size: 15px; }
+  .finding ul { margin: 6px 0 0; padding-left: 18px; font-size: 13px; }
+  .finding li { margin: 2px 0; }
+  .finding li a.src { margin-left: 6px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -2139,6 +2919,7 @@ function page(data) {
 </header>
 <nav>
   <button data-tab="overview" class="active">Overview</button>
+  <button data-tab="architecture">Architecture</button>
   <button data-tab="db">Database</button>
   <button data-tab="uml">Class diagram</button>
   <button data-tab="tests">Tests</button>
@@ -2147,6 +2928,7 @@ function page(data) {
 </nav>
 <main>
   <section id="tab-overview"></section>
+  <section id="tab-architecture" hidden></section>
   <section id="tab-db" hidden></section>
   <section id="tab-uml" hidden>
     <div class="toolbar">
@@ -2289,12 +3071,14 @@ function showTab(name) {
   if (sub && document.getElementById("sub-" + main + "-" + sub)) showSubTab(main, sub);
   const active = document.querySelector("#tab-" + main + " .subnav button.active");
   history.replaceState(null, "", "#" + main + (active ? "/" + active.dataset.sub : ""));
+  if (main === "architecture" && !document.getElementById("sub-architecture-components").hidden) renderC4();
 }
 function showSubTab(main, sub) {
   const section = document.getElementById("tab-" + main);
   section.querySelectorAll(".subnav button").forEach((b) => b.classList.toggle("active", b.dataset.sub === sub));
   section.querySelectorAll(".subpanel").forEach((p) => { p.hidden = p.id !== "sub-" + main + "-" + sub; });
   if (!section.hidden) history.replaceState(null, "", "#" + main + "/" + sub);
+  if (main === "architecture" && sub === "components" && !section.hidden) renderC4();
 }
 tabs.forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
@@ -2814,6 +3598,8 @@ function renderOverview() {
     tile(testClasses.length, "test classes · " + testMethods + " test methods") +
     tile('<a class="ref" href="#tab-testdata" title="Open the Test data tab">' + model.testData.length + '</a>', "test data sets") +
     tile(authObjectNames.size, "authorization objects checked · " + model.authChecks.length + " checks") +
+    tile('<a class="ref" href="#sub-architecture-findings" title="Open the findings in the Architecture tab">' + model.findings.length + '</a>',
+      "findings · " + model.findings.filter((f) => f.severity === "warning").length + " warnings") +
     '</div>';
 
   const types = [...new Set(model.objects.map((o) => o.typeText))];
@@ -3137,8 +3923,198 @@ function renderTestData() {
   filter();
 }
 
+// architecture -------------------------------------------------------------------------------
+${c4Mermaid.toString()}
+const OPS_OF = { SELECT: ["R"], INSERT: ["C"], UPDATE: ["U"], MODIFY: ["C", "U"], DELETE: ["D"] };
+const OP_CLASS = { C: "INSERT", R: "SELECT", U: "UPDATE", D: "DELETE" };
+function targetHref(t) {
+  if (!t) return "";
+  if (t.type === "oo") return ooById.has(t.id) ? "#" + ooAnchor(t.id) : "";
+  if (t.type === "ddic") return ddicIndex.has(t.id) ? "#" + anchor(t.id) : "";
+  if (t.type === "proc") return "#" + procAnchor(t.objectType, t.id);
+  if (t.type === "auth") return "#auth-" + mid(t.id);
+  if (t.type === "tc") return "#tc-" + t.id;
+  if (t.type === "msg") return "#msg-" + mid(t.id);
+  return "";
+}
+function targetLink(t, label, plain) {
+  const h = targetHref(t);
+  const cls = plain ? "ref" : "ref mono";
+  return h ? '<a class="' + cls + '" href="' + h + '">' + esc(label) + '</a>' : '<span class="' + (plain ? "" : "mono") + '">' + esc(label) + '</span>';
+}
+const tcLink = (no) => '<a class="ref mono" href="#tc-' + no + '">' + tcLabel(no) + '</a>';
+const optOn = (id) => { const i = document.getElementById(id); return !i || i.checked; };
+let c4Rendered = false;
+async function renderC4() {
+  const el = document.getElementById("c4");
+  if (!el || c4Rendered) return;
+  c4Rendered = true;
+  if (!model.components.elements.length) { el.innerHTML = '<p class="empty">No components found.</p>'; return; }
+  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+  mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "neutral", securityLevel: "strict", maxTextSize: 2000000, maxEdges: 20000,
+    c4: { useMaxWidth: false, diagramMarginY: 10 } });
+  const folder = document.getElementById("c4-folder");
+  const text = c4Mermaid(model.components, { db: optOn("c4-db"), local: optOn("c4-local"), auth: optOn("c4-auth"), boundary: folder ? folder.value : "" });
+  try {
+    const { svg } = await mermaid.render("c4svg" + (++renderCount), text);
+    el.innerHTML = svg;
+  } catch (e) {
+    el.innerHTML = '<div class="err">' + esc(e.message || e) + '\n\n' + esc(text) + '</div>';
+  }
+}
+function c4FolderSelect() {
+  // one folder at a time when the whole diagram would be too large to read; the largest folder first
+  const c = model.components;
+  if (c.boundaries.length < 2) return '';
+  const count = (b) => c.elements.filter((e) => e.boundary === b.alias).length;
+  const sorted = c.boundaries.slice().sort((a, b) => count(b) - count(a));
+  const initial = c.elements.length > 60 ? sorted[0].alias : "";
+  return '<label>Folder <select id="c4-folder"><option value=""' + (initial ? '' : ' selected') + '>all folders (' + c.elements.length + ')</option>' +
+    c.boundaries.map((b) => '<option value="' + esc(b.alias) + '"' + (b.alias === initial ? ' selected' : '') + '>' + esc(b.folder || model.source) + ' (' + count(b) + ')</option>').join("") +
+    '</select></label>';
+}
+function componentsPanel() {
+  const c = model.components;
+  if (!c.elements.length) return '<p class="empty">No components found.</p>';
+  const byAlias = new Map(c.elements.map((e) => [e.alias, e]));
+  const elLink = (alias) => { const e = byAlias.get(alias); return e ? targetLink(e.target, e.name) : esc(alias); };
+  const rows = c.elements.map((e) => {
+    const b = c.boundaries.find((x) => x.alias === e.boundary);
+    const out = c.relations.filter((r) => r.from === e.alias).map((r) => '<div><span class="dir">' + esc(r.label) + '</span> ' + elLink(r.to) + '</div>').join("");
+    return '<tr><td>' + targetLink(e.target, e.name) + '</td><td>' + esc(e.technology) + '</td><td class="mono">' + esc(b ? b.folder || model.source : "") + '</td>' +
+      '<td>' + esc(e.description) + '</td><td>' + out + '</td><td>' + (e.file ? srcLink(e.file, e.line, "open") : '') + '</td></tr>';
+  }).join("");
+  return '<div class="card"><div class="head"><h2>Components</h2><span class="desc">C4 level 3, derived from the code: global classes and interfaces, ' +
+    'local interfaces with their local implementations, programs and function groups, tables and views, authorization objects; grouped by folder. Test classes are left out.</span></div>' +
+    '<div class="body"><div class="toolbar" id="c4-toolbar">' + c4FolderSelect() +
+    '<label><input type="checkbox" id="c4-db" checked> Tables and views</label>' +
+    '<label><input type="checkbox" id="c4-local" checked> Local classes</label>' +
+    '<label><input type="checkbox" id="c4-auth" checked> Authorization objects</label></div>' +
+    '<div id="c4"></div><div class="legend">Relations: implements, inherits from, uses (attribute or call), raises, Open SQL (SELECT/INSERT/UPDATE/MODIFY/DELETE), ' +
+    'selects from (CDS data source, view base table), AUTHORITY-CHECK with its activities, access control (CDS access control with PFCG_AUTH). The table below lists the same.</div></div></div>' +
+    '<div class="card"><div class="head"><h2>Components and their relations</h2><span class="desc">' + c.elements.length + ' components · ' + c.relations.length + ' relations</span></div>' +
+    '<div class="scroll"><table class="grid"><thead><tr><th>Component</th><th>Technology</th><th>Folder</th><th>Description</th><th>Relations</th><th>Source</th></tr></thead><tbody>' +
+    rows + '</tbody></table></div></div>';
+}
+function crudPanel() {
+  const c = model.crud;
+  if (!c.rows.length) return '<p class="empty">No Open SQL in the production code.</p>';
+  const cell = (x) => {
+    if (!x) return '<td class="ops"></td>';
+    const title = x.sites.map((s) => s.operation + " in " + s.method + " · " + s.file + ":" + s.line)
+      .concat(x.via.length ? ["read through " + x.via.join(", ")] : []).join("\n");
+    const ops = x.ops.map((op) => {
+      const s = x.sites.find((y) => (OPS_OF[y.operation] || []).indexOf(op) >= 0);
+      const href = s ? srcHref(s.file, s.line) : "";
+      const tag = '<span class="op ' + OP_CLASS[op] + '">' + op + '</span>';
+      return href ? '<a href="' + esc(href) + '">' + tag + '</a>' : tag;
+    }).join(" ");
+    const via = x.via.length && x.ops.indexOf("R") < 0 ? '<span class="op via">r</span>' : '';
+    return '<td class="ops" title="' + esc(title) + '">' + ops + (ops && via ? ' ' : '') + via + '</td>';
+  };
+  const rowLink = (r) => r.classId ? targetLink({ type: "oo", id: r.classId }, r.label) : targetLink({ type: "proc", objectType: r.ownerType, id: r.owner }, r.label);
+  const matrix = '<div class="card"><div class="head"><h2>CRUD matrix</h2><span class="desc">which class, program or function group creates, reads, updates or deletes which table or view · production code only</span></div>' +
+    '<div class="body scroll"><table class="matrix"><thead><tr><th></th>' +
+    c.entities.map((e) => '<th class="rot"><div>' + ref(e.name) + '</div></th>').join("") + '</tr><tr><th></th>' +
+    c.entities.map((e) => '<th class="sub" title="' + esc(e.description) + '">' + esc(e.kind === "CDS view" ? "CDS" : e.kind === "DDIC view" ? "view" : "table") + (e.accessControl ? " · DCL" : "") + '</th>').join("") +
+    '</tr></thead><tbody>' + c.rows.map((r) => '<tr><td class="name">' + rowLink(r) + '</td>' + c.entities.map((e) => cell(r.cells[e.name])).join("") + '</tr>').join("") +
+    '</tbody></table><div class="legend"><span class="op INSERT">C</span> create (INSERT, MODIFY) · <span class="op SELECT">R</span> read (SELECT) · ' +
+    '<span class="op UPDATE">U</span> update (UPDATE, MODIFY) · <span class="op DELETE">D</span> delete · <span class="op via">r</span> read through a view (CDS data source or view base table) · ' +
+    'DCL: CDS access control · a letter opens the statement, the cell tooltip lists all</div></div></div>';
+  const perTable = '<div class="card"><div class="head"><h2>Per table and view</h2><span class="desc">who writes and who reads each table or view</span></div>' +
+    '<div class="scroll"><table class="grid"><thead><tr><th>Table/view</th><th>Kind</th><th>Created by</th><th>Read by</th><th>Updated by</th><th>Deleted by</th><th>Read through</th></tr></thead><tbody>' +
+    c.entities.map((e) => {
+      const who = (op) => c.rows.filter((r) => r.cells[e.name] && r.cells[e.name].ops.indexOf(op) >= 0).map(rowLink).join("<br>");
+      const via = [...new Set(c.rows.flatMap((r) => r.cells[e.name] ? r.cells[e.name].via : []))].map(ref).join(", ");
+      return '<tr><td>' + ref(e.name) + '</td><td>' + esc(e.kind) + (e.accessControl ? ' <span class="chip muted">access control</span>' : '') + '</td><td>' + who("C") + '</td><td>' + who("R") + '</td><td>' + who("U") + '</td><td>' + who("D") + '</td><td>' + via + '</td></tr>';
+    }).join("") + '</tbody></table></div></div>';
+  return matrix + perTable;
+}
+const MSG_STATUS = { "raised, tested": "c-test", "raised, not tested": "warn", "expected, raise not found": "key", "not used": "muted" };
+function messagesPanel() {
+  const m = model.messages;
+  if (!m.catalog.length) return '<p class="empty">No T100 messages found: no message class in the repository and no MESSAGE or T100 exception text in the code.</p>';
+  const sites = m.sites;
+  const cols = m.catalog.filter((e) => e.raisedAt.length || e.tests.length);
+  const classes = [...new Set(cols.map((e) => e.msgClass))];
+  let matrix = '';
+  if (cols.length && m.apis.length) {
+    let last = "";
+    const rows = m.apis.map((a) => {
+      let sep = "";
+      if (a.id !== last) {
+        last = a.id;
+        sep = '<tr class="sep"><td colspan="' + (cols.length + 2) + '">' + esc(a.kind) + ' ' + targetLink(a.kind === "function module" ? { type: "proc", objectType: "FUGR", id: a.id } : { type: "oo", id: a.id }, a.name) + '</td></tr>';
+      }
+      return sep + '<tr><td class="name">' + srcLink(a.file, a.line, a.method) + '</td>' +
+        '<td class="cell">' + (a.tests.length ? a.tests.map(tcLink).join(" ") : '<span class="chip warn">none</span>') + '</td>' +
+        cols.map((e) => {
+          const x = a.messages.find((y) => y.key === e.key);
+          if (!x) return '<td class="cell"></td>';
+          if (x.tests.length) return '<td class="cell" title="' + esc(e.key + " is expected by these tests") + '">' + x.tests.map(tcLink).join(" ") + '</td>';
+          return '<td class="cell"><span class="chip warn" title="' + esc((x.direct ? "raised in the method itself" : "raised in a method it calls") + ", no test expects it") + '">no test</span></td>';
+        }).join("") + '</tr>';
+    }).join("");
+    matrix = '<div class="card"><div class="head"><h2>Public methods × messages × tests</h2><span class="desc">rows: methods of global interfaces, public methods of global classes, function modules · ' +
+      'a cell: the method can raise the message (itself or through the methods it calls), with the tests that expect it, or <span class="chip warn">no test</span></span></div>' +
+      '<div class="body scroll"><table class="matrix msgs"><thead><tr><th></th><th></th>' +
+      classes.map((k) => '<th class="cat" colspan="' + cols.filter((e) => e.msgClass === k).length + '">' + esc(k) + '</th>').join("") + '</tr>' +
+      '<tr><th>Method</th><th class="sub">tests calling it</th>' + cols.map((e) => '<th class="no" title="' + esc(e.text) + '"><a class="ref" href="#msg-' + mid(e.key) + '">' + esc(e.no) + '</a></th>').join("") + '</tr></thead><tbody>' +
+      rows + '</tbody></table><div class="legend">The call graph follows own methods, aliases, attributes typed with a class or interface of the model, static calls, CALL FUNCTION and PERFORM; ' +
+      'calls through local variables are not followed. A test counts for a message when it calls the method and expects the message (CATCH after cl_abap_unit_assert=>fail with the message number).</div></div></div>';
+  }
+  const apiLabel = new Map(m.apis.map((a) => [a.key, a.name.toLowerCase() + (a.kind === "class" ? "=>" : "~") + a.method]));
+  const catalog = '<div class="card"><div class="head"><h2>Messages</h2><span class="desc">' + m.catalog.length + ' messages · where they are raised, which public methods can raise them, which tests expect them</span></div>' +
+    '<div class="scroll"><table class="grid"><thead><tr><th>Message</th><th>Text</th><th>Status</th><th>Raised in</th><th>Public methods</th><th>Expected by</th></tr></thead><tbody>' +
+    m.catalog.map((e) => '<tr id="msg-' + mid(e.key) + '"><td class="mono">' + esc(e.key) + '</td><td>' + esc(e.text) + (e.defined ? '' : ' <span class="chip muted">not in a message class of the model</span>') + '</td>' +
+      '<td><span class="chip ' + (MSG_STATUS[e.status] || "muted") + '">' + esc(e.status) + '</span></td>' +
+      '<td>' + e.raisedAt.map((i) => { const s = sites[i]; return '<div>' + srcLink(s.file, s.line, placeLabel(s)) + (s.exception ? ' <span class="dir">raises</span> ' + ooRef(s.exception) : '') + '</div>'; }).join("") + '</td>' +
+      '<td class="mono">' + e.apis.map((k) => esc(apiLabel.get(k) || k)).join("<br>") + '</td>' +
+      '<td>' + e.tests.map(tcLink).join(" ") + '</td></tr>').join("") + '</tbody></table></div></div>';
+  return matrix + catalog;
+}
+function findingsPanel() {
+  const list = model.findings;
+  if (!list.length) return '<p class="empty">No findings.</p>';
+  const tile = (n, label) => '<div class="tile"><b>' + n + '</b><span>' + esc(label) + '</span></div>';
+  const cats = [...new Set(list.map((f) => f.category))];
+  return '<div class="tiles">' + tile(list.filter((f) => f.severity === "warning").length, "warnings") + tile(list.filter((f) => f.severity !== "warning").length, "hints") +
+    cats.map((k) => tile(list.filter((f) => f.category === k).reduce((n, f) => n + f.items.length, 0), k.toLowerCase() + " · places")).join("") + '</div>' +
+    '<p class="sub" style="margin:-8px 0 16px">Detected from the code, so these are hints to look at, not verdicts.</p>' +
+    list.map((f) => '<div class="card finding" id="finding-' + esc(f.id) + '"><div class="head"><span class="mono sub">' + esc(f.id) + '</span>' +
+      '<span class="chip ' + (f.severity === "warning" ? "warn" : "muted") + '">' + esc(f.severity) + '</span><span class="chip">' + esc(f.category) + '</span>' +
+      '<h2>' + esc(f.title) + '</h2><span class="desc">' + f.items.length + (f.items.length === 1 ? " place" : " places") + '</span></div>' +
+      '<div class="body"><div class="sub">' + esc(f.detail) + '</div>' + findingItems(f.items) + '</div></div>').join("");
+}
+function findingItems(items) {
+  // long lists: the first 20, the rest behind a "more" toggle
+  const li = (i) => '<li>' + targetLink(i.target, i.label, true) + (i.file ? srcLink(i.file, i.line, "open") : '') + '</li>';
+  const first = items.slice(0, 20);
+  const rest = items.slice(20);
+  return '<ul>' + first.map(li).join("") + '</ul>' +
+    (rest.length ? '<details><summary class="sub" style="cursor:pointer">' + rest.length + ' more</summary><ul>' + rest.map(li).join("") + '</ul></details>' : '');
+}
+function renderArchitecture() {
+  const el = document.getElementById("tab-architecture");
+  const current = el.querySelector(".subnav button.active");
+  const sub = current ? current.dataset.sub : "components";
+  el.innerHTML = '<div class="subnav"><button data-sub="components">Components (' + model.components.elements.length + ')</button>' +
+    '<button data-sub="crud">CRUD matrix</button>' +
+    '<button data-sub="messages">Messages (' + model.messages.catalog.length + ')</button>' +
+    '<button data-sub="findings">Findings (' + model.findings.length + ')</button></div>' +
+    '<div class="subpanel" id="sub-architecture-components">' + componentsPanel() + '</div>' +
+    '<div class="subpanel" id="sub-architecture-crud">' + crudPanel() + '</div>' +
+    '<div class="subpanel" id="sub-architecture-messages">' + messagesPanel() + '</div>' +
+    '<div class="subpanel" id="sub-architecture-findings">' + findingsPanel() + '</div>';
+  el.querySelectorAll(".subnav button").forEach((b) => b.addEventListener("click", () => showSubTab("architecture", b.dataset.sub)));
+  el.querySelectorAll("#c4-toolbar input, #c4-toolbar select").forEach((i) => i.addEventListener("change", () => { c4Rendered = false; renderC4(); }));
+  c4Rendered = false;
+  showSubTab("architecture", sub);
+}
+
 function renderAll() {
   renderOverview();
+  renderArchitecture();
   renderDb();
   renderTests();
   renderTestData();
