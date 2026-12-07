@@ -12,9 +12,14 @@ npx skills add tobiashofmann/abap-model
 
 | Tab | Content |
 | --- | --- |
+| Overview | Counts, a filterable table of all ABAP objects, a concept matrix per class (DAO, factory, RAP, test doubles, ...) and all authorization checks. |
 | Database | Tables, structures, DDIC views, CDS views and table types. Fields with key, data element, domain, type, length, texts and fixed values. Every Open SQL access, and every place an object is used as a type. |
 | Class diagram | UML class diagram of classes, interfaces, test classes, programs, function groups, tables and CDS views, with inheritance, interfaces, associations and Open SQL edges. |
+| Tests | **Test cases**: one numbered row per test method with what is tested, why, how (test doubles, test data) and a link to the test. **Test classes**: what each test class tests, its doubles, test methods and test data. |
+| Test data | The test data per database table: each distinct row once, the tests that use it, and links to the code line that defines it, so new test data can be added in the right place. Test data feeder classes are detected. |
 | Object details | Signatures of methods, function modules and FORMs, attributes, types, and database accesses per object. |
+
+Links open the source at the right line in VS Code (or Cursor, Windsurf). A Markdown overview is written to `abap-model/objects.md`.
 
 The page is written to `abap-model/index.html` and works offline.
 

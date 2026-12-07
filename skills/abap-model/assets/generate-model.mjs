@@ -104,6 +104,7 @@ const CONCEPTS = [
   { id: "injection", label: "Test seam injection", short: "injection", cat: "test", re: /^TEST-INJECTION\b/i },
   { id: "localdouble", label: "Local test double", short: "test double", cat: "test",
     when: (c) => c.forTesting && !c.methods.some((m) => m.forTesting) && (c.interfaces.length > 0 || !!c.superClass) },
+  { id: "tdprovider", label: "Test data provider", short: "test data", cat: "test", when: (c, f) => f.tdProvider },
   { id: "rap", label: "RAP behavior implementation", short: "RAP", cat: "rap",
     when: (c) => !!c.behaviorDefinition || /^CL_ABAP_BEHAVIOR_(HANDLER|SAVER|SAVER_FAILED)$/.test(c.superClass) },
   { id: "eml", label: "EML (READ/MODIFY ENTITIES)", short: "EML", cat: "rap",
@@ -122,6 +123,10 @@ const CONCEPTS = [
   { id: "authcheck", label: "Authority check", short: "AUTHORITY-CHECK", cat: "security", when: (c, f) => f.authCount > 0 }
 ];
 const CONCEPT_CATEGORIES = { test: "Test", rap: "RAP", data: "Data access", design: "Design", security: "Security" };
+// key of a test data row's source position {file, line}; not a field, never shown as a column
+const SRC = "@src";
+// names of test data feeder classes
+const TD_PROVIDER_NAME = /(^|_)(TD|TEST_?DATA|TESTDATA|FEEDER|DATA_?PROVIDER|DATA_?FACTORY|DATA_?BUILDER|MOTHER)(_|$)/i;
 // receiver type of insert_test_data -> kind of test double
 const TEST_ENVIRONMENT = [
   [/OSQL/i, "SQL test double"], [/CDS/i, "CDS test double"], [/BOTD|BEHV/i, "RAP BO test double"]
@@ -193,6 +198,8 @@ const authObjects = collectAuthObjects();
 const testData = collectTestData();
 collectConcepts();
 collectTestRelations();
+const testCases = collectTestCases();
+const testDataTables = collectTestDataTables();
 const objects = collectObjects();
 
 const model = {
@@ -218,7 +225,9 @@ const model = {
   typeUsage,
   authChecks,
   authObjects,
-  testData
+  testData,
+  testCases,
+  testDataTables
 };
 
 // re-create the output from scratch, so objects removed from src disappear from the model
@@ -659,9 +668,11 @@ function describeMethod(m, info, fileName) {
       : exp.has(x.getName()) ? "exporting"
         : chg.has(x.getName()) ? "changing"
           : ret && ret.getName() === x.getName() ? "returning" : "importing";
+    const def = safe(() => (p.getParameterDefault(x.getName()) || p.getParameterDefault(x.getName().toUpperCase()))?.concatTokens(), undefined);
     params.push({
       name: x.getName(), direction, type: typeText(x.getType()),
-      optional: optional.has(x.getName().toUpperCase())
+      optional: optional.has(x.getName().toUpperCase()) || !!def,
+      ...(def ? { default: def } : {})
     });
   }
   const order = { importing: 0, exporting: 1, changing: 2, returning: 3 };
@@ -906,7 +917,9 @@ function collectAuthObjects() {
 
 function collectTestData() {
   // data a test inserts into a test double (insert_test_data), returns from a TDF double
-  // (configure_call( )->returning( )) or, in test code, writes with Open SQL
+  // (configure_call( )->returning( )) or, in test code, writes with Open SQL. Rows that come from
+  // a method (a helper method of the test class or a test data feeder class) are taken from that
+  // method, with the call's arguments in place of its parameters, see providerRows()
   const S = abaplint.Statements;
   const result = [];
   code.forEach((it, index) => {
@@ -921,12 +934,12 @@ function collectTestData() {
     } else if (call) {
       receiver = call[1];
       arg = call[2].replace(/^i_data\s*=\s*/i, "");
-      if (!/^VALUE\b/i.test(arg)) arg = arg.replace(/\s+[\w-]+\s*=.*$/, ""); // further named parameters
+      if (!/^VALUE\b/i.test(arg) && !parseCall(arg)) arg = arg.replace(/\s+[\w-]+\s*=.*$/, ""); // further named parameters
       const rtype = typeText(variableType(it, receiver));
       env = (TEST_ENVIRONMENT.find(([re]) => re.test(rtype)) || TEST_ENVIRONMENT.find(([re]) => re.test(receiver)) || [, "test double"])[1];
     } else if (it.st.get() instanceof S.InsertDatabase || it.st.get() instanceof S.ModifyDatabase) {
       table = it.st.findFirstExpression(abaplint.Expressions.DatabaseTable)?.concatTokens().toUpperCase() ?? "";
-      arg = it.code.match(/\b(?:FROM(?: TABLE)?|VALUES)\s+@?(VALUE\b.*|[\w>-]+)/i)?.[1] ?? "";
+      arg = it.code.match(/\b(?:FROM(?: TABLE)?|VALUES)\s+@?(VALUE\b.*|[\w>-]+(?:=>[\w]+)?(?:\(.*\))?)/i)?.[1] ?? "";
       env = "Open SQL " + (it.st.get() instanceof S.InsertDatabase ? "INSERT" : "MODIFY");
       if (!arg) return;
     } else return;
@@ -934,19 +947,32 @@ function collectTestData() {
     let sources = [];
     let builtElsewhere = false;
     let variable = "";
+    let direct;
     if (/^VALUE\b/i.test(arg)) {
       sources = [it];
       const t = arg.match(/^VALUE\s+([\w/]+(?:=>\w+)?)\s*\(/i)?.[1];
       if (t && t !== "#" && !table) table = rowTypeName(t, it);
+    } else if ((direct = providerRows(arg, it))) {
+      // insert_test_data( zcl_x_td=>rows( ) ): the rows come straight from a method
+      if (!table) table = rowTypeName(direct.type, direct.at);
     } else {
       variable = arg.replace(/^me->/i, "");
       ({ sources, builtElsewhere } = valueSources(index, variable));
       if (!table) table = tableOfVariable(it, variable);
     }
-    const { rows, fields, generated } = valueRows(sources);
+    const { rows, fields, generated, providers } = direct
+      ? { ...direct, fields: fieldsOf(direct.rows) }
+      : valueRows(sources);
+    if (variable && sources.length) applyFieldChanges(rows, variable, code.indexOf(sources[sources.length - 1]), index);
+    if (!table) table = providers.map((p) => p.table).find(Boolean) || "";
+    withConstants(rows, it.classId);
+    const kept = rows.slice(0, 50);
     result.push({
-      env, receiver, variable, table, rows: rows.slice(0, 50), rowCount: rows.length, fields, generated,
+      env, receiver, variable, table, rows: kept.map(stripSrc), rowCount: rows.length, fields: fieldsOf(rows), generated,
+      // where each row is written in the code: the VALUE line, the call of a provider method, ...
+      rowSources: kept.map((r) => r[SRC] || { file: it.file.getFilename(), line: it.line }),
       builtElsewhere: builtElsewhere || (!rows.length && !generated),
+      providers: uniqueProviders(providers),
       valueLine: sources[0]?.line ?? 0, ...place(it)
     });
   });
@@ -959,14 +985,20 @@ function variableType(it, name) {
 }
 
 function rowTypeName(name, it) {
-  // a table type of the model stands for its row type; class=>type is looked up in the class
-  const n = String(name).toUpperCase();
+  // a table type of the model stands for its row type; class=>type is looked up in the class,
+  // a plain name first in the types of the class the statement belongs to (TYPES tt_rows TYPE ... TABLE OF x)
+  const n = String(name || "").toUpperCase().replace(/^(?:(?:STANDARD|SORTED|HASHED) )?TABLE OF /, "");
+  const rowOf = (t) => String(t).toUpperCase().replace(/^(?:(?:STANDARD|SORTED|HASHED) )?TABLE OF /, "");
   const [owner, local] = n.split("=>");
   if (local) {
     const c = findOO(owner, it?.obj.getName() ?? "");
-    const t = c?.types.find((x) => x.name.toUpperCase() === local)?.type ?? "";
-    const row = String(t).toUpperCase().replace(/^TABLE OF /, "");
+    const row = rowOf(c?.types.find((x) => x.name.toUpperCase() === local)?.type ?? "");
     return /^[\w/]+$/.test(row) ? rowTypeName(row) : n;
+  }
+  const own = it && ooById.get(it.classId)?.types.find((x) => x.name.toUpperCase() === n);
+  if (own) {
+    const row = rowOf(own.type);
+    if (/^[\w/]+(=>\w+)?$/.test(row) && row !== n) return rowTypeName(row, it);
   }
   return tableTypes.find((t) => t.name === n)?.rowType || n;
 }
@@ -976,32 +1008,34 @@ function tableOfVariable(it, variable) {
   const type = variableType(it, variable);
   const row = type && type.constructor?.name === "TableType" ? type.getRowType() : type;
   const name = row ? typeText(row) : "";
-  if (/^[\w/]+$/.test(name) && !/^(VOID|ANY|DATA)$/i.test(name)) return rowTypeName(name);
-  const re = new RegExp("\\b" + escapeRe(variable) + " TYPE (?:(?:STANDARD|SORTED|HASHED) )?(?:TABLE OF )?([\\w/]+)", "i");
+  if (/^[\w/]+$/.test(name) && !/^(VOID|ANY|DATA)$/i.test(name)) return rowTypeName(name, it);
+  const re = new RegExp("\\b" + escapeRe(variable) + " TYPE (?:(?:STANDARD|SORTED|HASHED) )?(?:TABLE OF )?([\\w/]+(?:=>\\w+)?)", "i");
   for (const x of code) {
     if (x.classId !== it.classId || x.file !== it.file) continue;
     const m = x.code.match(re);
-    if (m) return rowTypeName(m[1]);
+    if (m) return rowTypeName(m[1], x);
   }
   return "";
 }
 
 function valueSources(index, variable, depth = 0) {
-  // statements that fill the variable before the call: the last "var = VALUE #( ... )" in the same
-  // method plus later APPEND/INSERT VALUE ... TO var; else the last such assignment in the class.
+  // statements that fill the variable before the call: the last "var = VALUE #( ... )" or
+  // "var = method( ... )" in the same method plus later APPEND/INSERT VALUE ... (or method( ... ))
+  // TO var; else the last such assignment in the class.
   // "var = CORRESPONDING #( other )" and "var = other" are followed to other (twice at most).
   const it = code[index];
   const v = escapeRe(variable);
   const assign = new RegExp("^(?:DATA\\()?(?:me->)?" + v + "\\)? = (.*)$", "i");
-  const append = new RegExp("^(?:APPEND|INSERT) (VALUE\\b.*) (?:TO|INTO TABLE|INTO) (?:me->)?" + v + "$", "i");
+  const append = new RegExp("^(?:APPEND|INSERT) (VALUE\\b.*|.+\\)) (?:TO|INTO TABLE|INTO) (?:me->)?" + v + "$", "i");
   const clear = new RegExp("^(?:CLEAR|FREE|REFRESH) (?:me->)?" + v + "$", "i");
+  const isSource = (rhs, x) => /^VALUE\b/i.test(rhs) || !!resolveMethod(rhs, x);
   const found = [];
   for (let j = index - 1; j >= 0; j--) {
     const x = code[j];
     if (x.file !== it.file || x.classId !== it.classId || x.method !== it.method) break;
     const a = x.code.match(assign);
     if (a) {
-      if (/^VALUE\b/i.test(a[1])) {
+      if (isSource(a[1], x)) {
         found.unshift(x);
         return { sources: found, builtElsewhere: false };
       }
@@ -1012,7 +1046,8 @@ function valueSources(index, variable, depth = 0) {
       }
       return { sources: found, builtElsewhere: true };
     }
-    if (append.test(x.code)) found.unshift(x);
+    const ap = x.code.match(append);
+    if (ap && isSource(ap[1], x)) found.unshift(x);
     else if (clear.test(x.code)) return { sources: found, builtElsewhere: false };
   }
   if (found.length) return { sources: found, builtElsewhere: false };
@@ -1021,15 +1056,36 @@ function valueSources(index, variable, depth = 0) {
     const x = code[j];
     if (x.file !== it.file || x.classId !== it.classId) continue;
     const a = x.code.match(assign);
-    if (a && /^VALUE\b/i.test(a[1])) return { sources: [x], builtElsewhere: false };
+    if (a && isSource(a[1], x)) return { sources: [x], builtElsewhere: false };
   }
   return { sources: [], builtElsewhere: true };
 }
 
-function valueRows(sources) {
-  // rows of VALUE #( f = v ( a = 1 b = 2 ) ( ... ) ): top-level assignments are defaults for each row
+function applyFieldChanges(rows, variable, from, to) {
+  // "lt_rows[ 3 ]-org_type = x." between filling the table and inserting it
+  if (from < 0) return;
+  const re = new RegExp("^(?:me->)?" + escapeRe(variable) + "\\[ (\\d+) \\]-([\\w-]+) = (.*)$", "i");
+  for (let j = from + 1; j < to; j++) {
+    const m = code[j].code.match(re);
+    if (m && rows[Number(m[1]) - 1]) rows[Number(m[1]) - 1][m[2].toLowerCase()] = shorten(m[3]);
+  }
+}
+
+function fieldsOf(rows) {
+  return [...new Set(rows.flatMap((r) => Object.keys(r)))].filter((k) => k !== SRC);
+}
+
+function shorten(v) {
+  return v.length > 80 ? v.slice(0, 77) + "..." : v;
+}
+
+function valueRows(sources, depth = 0) {
+  // rows of VALUE #( f = v ( a = 1 b = 2 ) ( ... ) ): top-level assignments are defaults for each row.
+  // A row that is a method call ( row( ... ) ) or a variable filled by one is replaced by the rows
+  // of that method. A source without VALUE is "var = method( ... )" or "APPEND method( ... ) TO var".
   const E = abaplint.Expressions;
   const rows = [];
+  const providers = [];
   let generated = false;
   const pairs = (nodes) => {
     const row = {};
@@ -1037,23 +1093,255 @@ function valueRows(sources) {
       if (n.get() instanceof E.FieldAssignment) {
         const k = n.findDirectExpression(E.FieldSub)?.concatTokens().toLowerCase() ?? "";
         const v = n.findDirectExpression(E.Source)?.concatTokens() ?? "";
-        if (k) row[k] = v.length > 80 ? v.slice(0, 77) + "..." : v;
+        if (k) row[k] = shorten(v);
       } else if (n.get() instanceof E.Source) row.table_line = n.concatTokens();
     }
     return row;
   };
+  const fromMethod = (expr, it, at) => {
+    // at: where the call is written; a single row returned by the method is defined there
+    const sub = providerRows(expr, it, depth);
+    if (!sub) return false;
+    if (at && sub.rows.length === 1) sub.rows[0] = { ...sub.rows[0], [SRC]: at };
+    rows.push(...sub.rows);
+    providers.push(...sub.providers);
+    generated = generated || sub.generated;
+    return true;
+  };
   for (const it of sources) {
     const vb = it.st.findFirstExpression(E.ValueBody);
-    if (!vb) continue;
+    if (!vb) {
+      const rhs = it.code.match(/^(?:DATA\()?[\w>-]+\)? = (.*)$/i)?.[1] ?? it.code.match(/^(?:APPEND|INSERT) (.+) (?:TO|INTO TABLE|INTO) [\w>-]+$/i)?.[1];
+      if (rhs) fromMethod(rhs, it, srcOf(it));
+      continue;
+    }
     const children = vb.getChildren();
     if (vb.findDirectExpression(E.For)) generated = true;
     const defaults = pairs(children.filter((c) => c.get() instanceof E.FieldAssignment));
     const lines = children.filter((c) => c.get() instanceof E.ValueBodyLine);
-    if (!lines.length && Object.keys(defaults).length) rows.push(defaults);
-    for (const l of lines) rows.push({ ...defaults, ...pairs(l.getChildren()) });
+    if (!lines.length && Object.keys(defaults).length) rows.push({ ...defaults, [SRC]: srcOf(it) });
+    for (const l of lines) {
+      const at = { file: it.file.getFilename(), line: l.getFirstToken().getStart().getRow() };
+      const row = { ...defaults, ...pairs(l.getChildren()) };
+      const keys = Object.keys(row);
+      if (keys.length === 1 && keys[0] === "table_line") {
+        // ( row( ... ) ) or ( ls_row ) with "DATA(ls_row) = row( ... )" before
+        let expr = row.table_line;
+        let where = at;
+        if (/^[a-z_][\w]*$/i.test(expr)) {
+          const a = assignedCall(code.indexOf(it), expr);
+          if (a) { expr = a.expr; where = srcOf(a.it); }
+        }
+        if (fromMethod(expr, it, where)) continue;
+      }
+      rows.push({ ...row, [SRC]: at });
+    }
   }
-  const fields = [...new Set(rows.flatMap((r) => Object.keys(r)))];
-  return { rows, fields, generated };
+  return { rows, fields: fieldsOf(rows), generated, providers };
+}
+
+function assignedCall(index, variable) {
+  // right-hand side of the last "DATA(var) = method( ... )" before the statement, in the same method
+  if (index < 0) return undefined;
+  const it = code[index];
+  const re = new RegExp("^(?:DATA\\()?" + escapeRe(variable) + "\\)? = (.*)$", "i");
+  for (let j = index - 1; j >= 0; j--) {
+    const x = code[j];
+    if (x.file !== it.file || x.classId !== it.classId || x.method !== it.method) break;
+    const m = x.code.match(re);
+    if (m) return { expr: m[1], it: x };
+  }
+  return undefined;
+}
+
+function srcOf(it) {
+  return { file: it.file.getFilename(), line: it.line };
+}
+function stripSrc(row) {
+  const { [SRC]: _, ...rest } = row;
+  return rest;
+}
+
+// ---- test data providers -------------------------------------------------------------------
+
+function parseCall(expr) {
+  // "row( a = 1 )", "zcl_x_td=>rows( )", "lo_td->rows( 3 )", "me->row( ... )"
+  const m = String(expr || "").trim().match(/^(?:([\w/]+)(=>|->))?(\w+)\(\s*(.*?)\s*\)$/s);
+  if (!m) return undefined;
+  return { receiver: m[1] || "", arrow: m[2] || "", method: m[3], args: m[4].replace(/^EXPORTING\s+/i, "") };
+}
+
+function splitArgs(s) {
+  // "a = 1 b = VALUE #( x = 2 )" -> [["a", "1"], ["b", "VALUE #( x = 2 )"]]; one unnamed argument -> [["", s]]
+  s = s.trim();
+  if (!s) return [];
+  const cuts = [];
+  let depth = 0, quote = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) { if (ch === quote) quote = ""; continue; }
+    if (ch === "'" || ch === "`" || ch === "|") { quote = ch; continue; }
+    if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth--;
+    else if (depth === 0 && (i === 0 || s[i - 1] === " ")) {
+      const m = s.slice(i).match(/^([\w~]+) = /);
+      if (m) cuts.push([i, m[1], i + m[0].length]);
+    }
+  }
+  if (!cuts.length || cuts[0][0] !== 0) return [["", s]];
+  return cuts.map(([, name, from], k) => [name, s.slice(from, k + 1 < cuts.length ? cuts[k + 1][0] : s.length).trim()]);
+}
+
+function resolveMethod(expr, it) {
+  // the method of the model a call expression names, with the class that implements it
+  const call = parseCall(expr);
+  if (!call) return undefined;
+  const ownerName = it.obj.getName();
+  let cls;
+  if (!call.receiver || /^me$/i.test(call.receiver)) cls = ooById.get(it.classId);
+  else if (call.arrow === "=>") cls = findOO(call.receiver, ownerName);
+  else cls = findOO(typeText(variableType(it, call.receiver)), ownerName);
+  for (let n = 0; cls && n < 5; n++) {
+    const method = cls.methods.find((m) => m.name.toUpperCase() === call.method.toUpperCase());
+    if (method) {
+      const ret = method.params.find((p) => p.direction === "returning");
+      return ret ? { call, cls, method, ret } : undefined;
+    }
+    cls = findOO(cls.superClass, cls.owner);
+  }
+  return undefined;
+}
+
+function providerRows(expr, it, depth = 0) {
+  // rows a method returns: "r = VALUE #( ... )", "r-field = x", "APPEND VALUE #( ... ) TO r",
+  // "r = other( ... )"; importing parameters are replaced by the call's arguments or their DEFAULT.
+  // DO n TIMES with a literal n repeats the rows with sy-index = 1..n.
+  if (depth > 2) return undefined;
+  const target = resolveMethod(expr, it);
+  if (!target) return undefined;
+  const { call, cls, method, ret } = target;
+  const body = code.filter((x) => x.classId === cls.id && x.method.toUpperCase() === method.name.toUpperCase());
+  if (!body.length) return undefined;
+
+  const importing = method.params.filter((p) => p.direction === "importing");
+  const values = new Map();
+  for (const [name, value] of splitArgs(call.args)) {
+    const p = name ? importing.find((x) => x.name.toUpperCase() === name.toUpperCase())
+      : importing.find((x) => !x.optional) || importing[0];
+    if (p) values.set(p.name.toLowerCase(), value);
+  }
+  for (const p of importing) if (!values.has(p.name.toLowerCase()) && p.default) values.set(p.name.toLowerCase(), p.default);
+  const subst = (v) => substitute(v, values);
+
+  const r = escapeRe(ret.name);
+  const rows = [];
+  const providers = [];
+  let generated = false;
+  const loops = [];
+  const add = (list) => {
+    // rows added inside DO n TIMES: n copies with sy-index replaced, or one row and "generated"
+    const loop = loops[loops.length - 1];
+    if (!loop) { rows.push(...list); return; }
+    const n = Number(subst(loop.match(/^DO (\S+) TIMES$/i)?.[1] ?? ""));
+    if (Number.isInteger(n) && n > 0 && n <= 50) {
+      for (let i = 1; i <= n; i++) {
+        rows.push(...list.map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) =>
+          [k, k === SRC ? v : normalize(v.replace(/\{ sy-index \}/gi, String(i)).replace(/\bsy-index\b/gi, String(i)))]))));
+      }
+    } else {
+      generated = true;
+      rows.push(...list);
+    }
+  };
+  const sub = (rhs, x) => {
+    const s = valueRows([{ ...x, code: "r = " + rhs }], depth + 1);
+    providers.push(...s.providers);
+    generated = generated || s.generated;
+    return s.rows;
+  };
+  for (const x of body) {
+    const s = x.code;
+    let m;
+    if (/^(DO|WHILE|LOOP)\b/i.test(s)) { loops.push(s); continue; }
+    if (/^(ENDDO|ENDWHILE|ENDLOOP)$/i.test(s)) { loops.pop(); continue; }
+    if ((m = s.match(new RegExp("^" + r + " = (.*)$", "i")))) {
+      rows.length = 0;
+      if (/^VALUE\b/i.test(m[1])) {
+        const v = valueRows([x], depth + 1);
+        providers.push(...v.providers);
+        generated = generated || v.generated;
+        add(v.rows);
+      } else add(sub(m[1], x));
+    } else if ((m = s.match(new RegExp("^" + r + "\\[ (\\d+) \\]-([\\w-]+) = (.*)$", "i")))) {
+      if (rows[Number(m[1]) - 1]) rows[Number(m[1]) - 1][m[2].toLowerCase()] = m[3];
+    } else if ((m = s.match(new RegExp("^" + r + "-([\\w-]+) = (.*)$", "i")))) {
+      if (!rows.length) rows.push({ [SRC]: srcOf(x) });
+      rows[rows.length - 1][m[1].toLowerCase()] = m[2];
+    } else if ((m = s.match(new RegExp("^(?:APPEND|INSERT) (.+) (?:TO|INTO TABLE|INTO) " + r + "$", "i")))) {
+      if (/^VALUE\b/i.test(m[1])) {
+        const v = valueRows([x], depth + 1);
+        providers.push(...v.providers);
+        add(v.rows);
+      } else add(sub(m[1], x));
+    }
+  }
+  const resolved = withConstants(rows.map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, k === SRC ? v : shorten(subst(v))]))), cls.id);
+  return {
+    rows: resolved, generated, type: ret.type, at: body[0],
+    providers: [{
+      classId: cls.id, className: cls.name, owner: cls.owner, local: cls.local, forTesting: cls.forTesting,
+      sameClass: cls.id === it.classId, method: method.name, returns: ret.type,
+      table: rowTypeName(ret.type, body[0]), file: method.file, line: method.line
+    }, ...providers]
+  };
+}
+
+function withConstants(rows, classId) {
+  // a value that is a constant of the class (co_status) shows the constant's value ('A')
+  const constantCache = withConstants.cache || (withConstants.cache = new Map()); // module code runs before this declaration
+  if (!constantCache.has(classId)) {
+    const map = new Map();
+    for (const x of code) {
+      if (x.classId !== classId) continue;
+      const m = x.code.match(/^CONSTANTS:? ([\w]+) TYPE [\w/=>-]+ VALUE (.+)$/i);
+      if (m && !/^IS INITIAL$/i.test(m[2])) map.set(m[1].toUpperCase(), m[2].replace(/\s*,$/, ""));
+    }
+    constantCache.set(classId, map);
+  }
+  const map = constantCache.get(classId);
+  if (!map.size) return rows;
+  for (const row of rows) for (const k of Object.keys(row)) {
+    const c = map.get(String(row[k]).toUpperCase());
+    if (c) row[k] = c;
+  }
+  return rows;
+}
+
+function substitute(v, values) {
+  // parameters in a value: '{ iv_org }' in a string template takes a literal's text, else the argument
+  let out = String(v);
+  for (const [name, value] of values) {
+    const lit = value.match(/^'(.*)'$|^`(.*)`$/s);
+    if (lit) out = out.replace(new RegExp("\\{ " + escapeRe(name) + " \\}", "gi"), lit[1] ?? lit[2]);
+    out = out.replace(new RegExp("(^|[^\\w>~-])" + escapeRe(name) + "(?![\\w(])", "gi"), (_, pre) => pre + value);
+  }
+  return normalize(out);
+}
+
+function normalize(v) {
+  // |file.txt| without embedded expressions reads better as 'file.txt'
+  const t = v.match(/^\|([^{}|]*)\|$/);
+  return t ? "'" + t[1] + "'" : v;
+}
+
+function uniqueProviders(list) {
+  const seen = new Set();
+  return list.filter((p) => {
+    const k = p.classId + "->" + p.method.toUpperCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
 }
 
 function collectConcepts() {
@@ -1082,6 +1370,10 @@ function collectConcepts() {
         (sql.some((u) => u.operation === "SELECT") && !/GENERATOR|(^|_)GEN(_|$)/i.test(c.name) &&
           ownMethods.length > 0 && sqlMethods.size * 2 >= ownMethods.length)),
       singleton,
+      // a test data feeder: another class takes test data rows from its methods, or a test-only
+      // class without test methods named like one (ZCL_X_TD, LCL_TEST_DATA, ZCL_X_FEEDER, ...)
+      tdProvider: testData.some((d) => d.classId !== c.id && d.providers.some((p) => p.classId === c.id)) ||
+        (c.forTesting && !c.methods.some((m) => m.forTesting) && TD_PROVIDER_NAME.test(c.name)),
       factory: !c.forTesting && (/FACTORY/i.test(c.name) || c.methods.some((m) => m.static &&
         /^(CREATE|NEW|GET|BUILD|FACTORY)/i.test(m.name) && returning(m) && !selfType(returning(m).type) &&
         (isInterfaceType(returning(m).type) || !!findOO(returning(m).type, c.owner)))),
@@ -1167,6 +1459,169 @@ function collectTestRelations() {
     const list = /SQL/.test(d.env) ? c?.doubles.sql : /CDS/.test(d.env) ? c?.doubles.cds : undefined;
     if (list?.length === 1) d.table = list[0];
   }
+}
+
+function collectTestDataTables() {
+  // test data per database table: equal rows of all tests merged into one list, each row with the
+  // places it is written in the code and the tests that insert it. Every transparent table of the
+  // model is listed, also without test data. Sets the row numbers (rowRefs) on each test data set.
+  const caseOf = new Map();
+  for (const t of testCases) for (const i of t.testData) caseOf.set(i, t);
+  const where = (src) => {
+    // "class=>method" or "class->method" around a source line
+    let hit;
+    for (const x of code) if (x.file.getFilename() === src.file && x.line <= src.line && x.classId) hit = x;
+    const c = hit && ooById.get(hit.classId);
+    return c ? c.name + (c.global ? "=>" : "->") + hit.method.toLowerCase() : src.file;
+  };
+  const isDb = (t) => t.tabclass !== "INTTAB" && t.tabclass !== "APPEND";
+  const names = [...new Set([
+    ...tables.filter(isDb).map((t) => t.name), ...views.map((v) => v.name), ...cdsViews.map((c) => c.name),
+    ...testData.map((d) => d.table || "")
+  ])].filter((n) => n || testData.some((d) => !d.table));
+  return names.map((name) => {
+    const sets = testData.map((d, i) => [d, i]).filter(([d]) => (d.table || "") === name);
+    const ddic = tables.find((t) => t.name === name) || views.find((t) => t.name === name) || cdsViews.find((t) => t.name === name);
+    const ddicFields = (ddic?.fields || ddic?.elements || []).map((f) => String(f.name || f.alias || "").toLowerCase()).filter(Boolean);
+    const used = new Set(sets.flatMap(([d]) => d.fields));
+    const fields = [...ddicFields.filter((f) => used.has(f)), ...[...used].filter((f) => !ddicFields.includes(f))];
+    const rows = [];
+    const byKey = new Map();
+    for (const [d, i] of sets) {
+      d.rowRefs = [];
+      d.rows.forEach((r, k) => {
+        const key = fields.map((f) => r[f] ?? "").join("\u0001");
+        let row = byKey.get(key);
+        if (!row) {
+          row = { no: rows.length + 1, values: Object.fromEntries(fields.filter((f) => r[f] !== undefined).map((f) => [f, r[f]])), sources: [], users: [] };
+          byKey.set(key, row);
+          rows.push(row);
+        }
+        const src = d.rowSources[k];
+        if (src && !row.sources.some((x) => x.file === src.file && x.line === src.line)) row.sources.push({ ...src, where: where(src) });
+        if (!row.users.some((u) => u.set === i)) {
+          const t = caseOf.get(i);
+          row.users.push({ set: i, testCase: t ? t.no : 0, classId: d.classId, className: d.className, method: d.method, file: d.file, line: d.line });
+        }
+        d.rowRefs.push(row.no);
+      });
+    }
+    // where to add rows: the provider methods the tests call, else the statement that inserts inline
+    const definedIn = [];
+    for (const [d] of sets) {
+      const p = d.providers[0];
+      const place = p ? { label: p.className.toLowerCase() + (p.local ? "->" : "=>") + p.method.toLowerCase() + "( )", file: p.file, line: p.line, provider: true }
+        : { label: d.className + "->" + d.method + " (inline)", file: d.file, line: d.valueLine || d.line, provider: false };
+      if (!definedIn.some((x) => x.label === place.label)) definedIn.push(place);
+    }
+    return {
+      table: name, kind: ddic ? (tables.includes(ddic) ? "table" : views.includes(ddic) ? "DDIC view" : "CDS view") : "",
+      description: ddic?.description || "", fields, rows, sets: sets.map(([, i]) => i), definedIn
+    };
+  });
+}
+
+function collectTestCases() {
+  // one entry per test method: what it calls of the code under test, why (ABAP Doc of the test
+  // method or the comment it starts with), how (test doubles, fixture, test data, assertions,
+  // expected exception) and a short description from its name
+  const messages = new Map(); // message class -> number -> text
+  for (const obj of reg.getObjects()) {
+    if (obj.getType() !== "MSAG") continue;
+    messages.set(obj.getName().toUpperCase(), new Map(safe(() => obj.getMessages(), []).map((m) => [m.getNumber(), m.getMessage()])));
+  }
+  const result = [];
+  const raw = new Map();
+  const lines = (file) => {
+    if (!raw.has(file)) {
+      const f = reg.getObjects().flatMap((o) => o.getFiles()).find((x) => x.getFilename() === file);
+      raw.set(file, f ? f.getRaw().split(/\r?\n/) : []);
+    }
+    return raw.get(file);
+  };
+  const DOUBLE = { sql: "SQL test double", cds: "CDS test double", tdf: "TDF double", fm: "function module double", bo: "RAP BO double" };
+  for (const c of classes) {
+    if (!c.forTesting || !c.methods.some((m) => m.forTesting)) continue;
+    const statements = code.filter((it) => it.classId === c.id);
+    const inMethod = (name) => statements.filter((it) => it.method.toUpperCase() === name.toUpperCase());
+    // code under test: attributes and static calls of production classes/interfaces of the model
+    const prodType = (t) => { const o = findOO(t, c.owner); return o && !o.forTesting ? o : undefined; };
+    const receivers = new Map(c.attributes.filter((a) => prodType(a.type)).map((a) => [a.name.toUpperCase(), prodType(a.type)]));
+    // fixture: setup/class_setup and the doubles it creates
+    const fixtureCode = [...inMethod("setup"), ...inMethod("class_setup")];
+    const localDoubles = [...new Set(fixtureCode.flatMap((it) => [...it.code.matchAll(/\bNEW ([\w/]+)\(/gi)].map((m) => findOO(m[1], c.owner)))
+      .filter((o) => o && o.forTesting && !o.methods.some((m) => m.forTesting)).map((o) => o.name))];
+    const fixture = [
+      ...Object.entries(c.doubles).filter(([k, v]) => v.length && k !== "tdf").map(([k, v]) => DOUBLE[k] + " " + v.join(", ")),
+      ...localDoubles.map((n) => "local double " + n)
+    ];
+    const msgClass = [...messages.keys()].find((n) => statements.some((it) => it.code.toUpperCase().includes("'" + n + "'")));
+    const msgOf = (it) => [...it.code.matchAll(/\w*msgno\s*=\s*'(\d+)'/gi)].map((m) => m[1].padStart(3, "0"));
+
+    for (const m of c.methods.filter((x) => x.forTesting)) {
+      const body = inMethod(m.name);
+      // what: methods of the code under test it calls
+      const calls = new Map();
+      const addCall = (o, name) => {
+        if (!o.methods.some((x) => x.name.toUpperCase() === name.toUpperCase()) && !o.interfaces.length) return;
+        if (!calls.has(o.id)) calls.set(o.id, new Set());
+        calls.get(o.id).add(name.toLowerCase());
+      };
+      const locals = new Map();
+      for (const it of body) {
+        const n = it.code.match(/^(?:DATA\()?(\w+)\)? = NEW ([\w/]+)\(/i);
+        if (n && prodType(n[2])) locals.set(n[1].toUpperCase(), prodType(n[2]));
+        for (const x of it.code.matchAll(/\b([\w/]+)(->|=>)(\w+)\(/g)) {
+          const o = x[2] === "->" ? (receivers.get(x[1].replace(/^me$/i, "").toUpperCase()) || locals.get(x[1].toUpperCase()))
+            : prodType(x[1]);
+          if (o) addCall(o, x[3]);
+        }
+      }
+      const what = [...calls].map(([id, names]) => ({ id, name: ooById.get(id).name, methods: [...names] }));
+
+      // why: ABAP Doc of the declaration, else the comment the implementation starts with
+      const src = lines(m.file);
+      const decl = src.findIndex((l) => new RegExp("^\\s*(?:CLASS-)?METHODS:?\\s+" + escapeRe(m.name) + "\\b", "i").test(l));
+      const doc = [];
+      for (let i = decl - 1; decl > 0 && i >= 0 && /^\s*"!/.test(src[i]); i--) doc.unshift(src[i].replace(/^\s*"!\s?/, "").trim());
+      let lead = [];
+      for (let i = m.line; i < src.length && i < m.line + 3; i++) {
+        const l = src[i].trim();
+        if (/^"(?!!)/.test(l)) lead.push(l.replace(/^"\s?/, ""));
+        else if (/^\*/.test(l)) lead.push(l.replace(/^\*\s?/, ""));
+        else if (lead.length || l) break;
+      }
+      const why = doc.filter((l) => !/^@/.test(l)).join(" ").replace(/<[^>]+>/g, "").trim() || lead.join(" ");
+
+      // how: fixture, doubles and test data of the method, expected exception, assertions
+      const data = testData.map((d, i) => [d, i]).filter(([d]) => d.classId === c.id && d.method.toUpperCase() === m.name.toUpperCase());
+      const tdf = [...new Set(body.flatMap((it) => /\bCL_ABAP_TESTDOUBLE=>CREATE\b/i.test(it.code) ? [...it.code.matchAll(/'([^']+)'/g)].map((x) => x[1].toUpperCase()) : []))];
+      const sql = [...new Set(sqlUsage.filter((u) => u.classId === c.id && u.method.toUpperCase() === m.name.toUpperCase() && u.operation !== "SELECT").map((u) => u.operation + " " + u.table))];
+      const asserts = body.reduce((n, it) => n + (it.code.match(/\bcl_abap_unit_assert=>(?!fail\b)\w+\(/gi) || []).length, 0) +
+        body.filter((it) => c.methods.some((x) => !x.forTesting && /^assert/i.test(x.name) && new RegExp("^(?:me->)?" + x.name + "\\(", "i").test(it.code))).length;
+      const failAt = body.findIndex((it) => /\bcl_abap_unit_assert=>fail\(/i.test(it.code));
+      const caught = failAt >= 0 ? body.slice(failAt).map((it) => it.code.match(/^CATCH ([\w/ ]+?)(?: INTO .*)?$/i)?.[1]).find(Boolean) : undefined;
+      const msgnos = failAt >= 0 ? body.slice(failAt).flatMap(msgOf) : [];
+      const expected = caught ? {
+        exception: caught.toUpperCase(),
+        messages: msgnos.map((no) => ({ no, text: msgClass ? messages.get(msgClass)?.get(no) || "" : "" })), messageClass: msgClass || ""
+      } : undefined;
+      const how = [
+        ...fixture,
+        ...tdf.map((n) => "TDF double " + n),
+        ...data.map(([d]) => "test data: " + d.rowCount + (d.rowCount === 1 ? " row" : " rows") + (d.table ? " in " + d.table : "") +
+          (d.providers.length ? " from " + d.providers[0].className.toLowerCase() + (d.providers[0].sameClass ? "->" : "=>") + d.providers[0].method + "( )" : " inline")),
+        ...sql.map((x) => "Open SQL " + x)
+      ];
+      result.push({
+        no: result.length + 1, classId: c.id, className: c.name, owner: c.owner, method: m.name, file: m.file, line: m.line,
+        description: m.name.replace(/_+/g, " ").toLowerCase(),
+        what, why, how, assertions: asserts, expected, testData: data.map(([, i]) => i),
+        riskLevel: c.riskLevel, duration: c.duration
+      });
+    }
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1389,6 +1844,22 @@ function byOwnerThenName(a, b) {
 // markdown overview (objects.md, and the --md file)
 // ---------------------------------------------------------------------------------------------
 
+function testDataProviders(list) {
+  // provider methods with the test data sets that take rows from them
+  const map = new Map();
+  for (const d of list) for (const p of d.providers) {
+    const k = p.classId + "->" + p.method.toUpperCase();
+    if (!map.has(k)) map.set(k, { ...p, users: [] });
+    map.get(k).users.push(d);
+  }
+  return [...map.values()].sort((a, b) => a.classId.localeCompare(b.classId) || a.method.localeCompare(b.method));
+}
+
+function providerKind(p) {
+  if (p.users.every((d) => d.classId === p.classId)) return "helper method of the test class";
+  return "test data " + (p.forTesting ? "class (FOR TESTING" : "class (") + (p.local ? ", local)" : ", global)").replace("(, ", "(");
+}
+
 function markdown(m, dir, withDate = true) {
   const cell = (s) => String(s ?? "").replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
   const mono = (s) => s ? "`" + String(s).replace(/`/g, "'").replace(/\|/g, "\\|") + "`" : "";
@@ -1442,12 +1913,55 @@ function markdown(m, dir, withDate = true) {
     cell(Object.entries(c.doubles).filter(([, v]) => v.length).map(([k, v]) => k.toUpperCase() + ": " + v.join(", ")).join("; "))
   ])));
 
+  const providerName = (p) => (p.local ? ooName(p.classId) : p.className) + "->" + p.method;
+  out.push(`## Test cases (${m.testCases.length})`, "");
+  const pad = Math.max(2, String(m.testCases.length).length);
+  out.push(table(["No.", "Test class", "What is tested", "Why", "How", "Description", "Test"], m.testCases.map((t) => [
+    "T" + String(t.no).padStart(pad, "0"), cell(ooName(t.classId)),
+    cell(t.what.map((w) => w.name + " → " + w.methods.join(", ")).join("; ")),
+    cell([t.why, t.expected ? "expects " + t.expected.exception + t.expected.messages.map((x) => " · " + (t.expected.messageClass ? t.expected.messageClass + " " : "") + x.no + (x.text ? " \u201c" + x.text + "\u201d" : "")).join("")
+      : t.assertions + (t.assertions === 1 ? " check" : " checks") + " of the result"].filter(Boolean).join(" — ")),
+    cell(t.how.join("; ")), cell(t.description), link(t.method, t.file, t.line)
+  ])));
+
   out.push(`## Test data (${m.testData.length})`, "");
-  out.push(table(["Test class", "Method", "Inserted with", "Table/entity", "Rows", "Fields", "Source"], m.testData.map((d) => [
+  out.push(table(["Test class", "Method", "Inserted with", "Table/entity", "Rows", "Provided by", "Fields", "Source"], m.testData.map((d) => [
     cell(ooName(d.classId) || d.className), mono(d.method), cell(d.env), mono(d.table),
     d.generated ? "generated" : d.builtElsewhere ? "built elsewhere" : String(d.rowCount),
+    d.providers.map((p) => link(providerName(p), p.file, p.line)).join(", ") || "inline",
     cell(d.fields.join(", ")), link(d.file + ":" + d.line, d.file, d.line)
   ])));
+
+  const providers = testDataProviders(m.testData);
+  out.push(`### Test data providers (${providers.length})`, "");
+  out.push(table(["Provider", "Kind", "Returns", "Used by"], providers.map((p) => [
+    link(providerName(p), p.file, p.line), cell(providerKind(p)), mono(p.returns),
+    cell([...new Set(p.users.map((d) => ooName(d.classId) + "->" + d.method))].join(", "))
+  ])));
+
+  const tc = (no) => "T" + String(no).padStart(pad, "0");
+  const groups = m.testDataTables.filter((g) => g.sets.length);
+  const empty = m.testDataTables.filter((g) => !g.sets.length);
+  out.push(`## Test data per database table (${groups.length} of ${m.testDataTables.length} tables)`, "");
+  if (empty.length) out.push("Without test data: " + empty.map((g) => mono(g.table)).join(", "), "");
+  for (const g of groups) {
+    out.push(`### ${cell(g.table || "unknown table")}` + (g.description ? ` · ${cell(g.description)}` : ""), "");
+    out.push("Add test data in: " + g.definedIn.map((x) => link(x.label, x.file, x.line)).join(", "), "");
+    if (g.rows.length) {
+      out.push(table(["#", ...g.fields.map(cell), "Defined in", "Used by tests"], g.rows.map((r) => [
+        "R" + r.no, ...g.fields.map((f) => mono(r.values[f] ?? "")),
+        r.sources.map((x) => link(x.where + ":" + x.line, x.file, x.line)).join("<br>"),
+        r.users.map((u) => (u.testCase ? tc(u.testCase) + " " : "") + link(u.method, u.file, u.line)).join("<br>")
+      ])));
+    }
+    out.push(table(["Test", "Test class", "Inserted with", "Rows", "Taken from"], g.sets.map((i) => {
+      const d = m.testData[i];
+      const t = m.testCases.find((x) => x.testData.includes(i));
+      return [(t ? tc(t.no) + " " : "") + link(d.method, d.file, d.line), cell(ooName(d.classId)), cell(d.env),
+        d.rowRefs?.length ? d.rowRefs.map((n) => "R" + n).join(", ") : d.generated ? "generated" : "built elsewhere",
+        d.providers.map((p) => link(p.className.toLowerCase() + (p.local ? "->" : "=>") + p.method.toLowerCase() + "( )", p.file, p.line)).join(", ") || "inline"];
+    })));
+  }
 
   out.push(`## Authorization checks (${m.authChecks.length})`, "");
   const authText = new Map(m.authObjects.map((a) => [a.name, a.text]));
@@ -1505,6 +2019,16 @@ function page(data) {
   nav { display: flex; gap: 4px; padding: 16px 28px 0; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 5; }
   nav button { border: 0; background: none; color: var(--muted); font: inherit; padding: 8px 14px; cursor: pointer; border-bottom: 2px solid transparent; }
   nav button.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+  .subnav { display: inline-flex; gap: 2px; padding: 3px; margin-bottom: 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  .subnav button { border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; padding: 5px 14px; border-radius: 6px; cursor: pointer; }
+  .subnav button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  table.cases td.no { font-family: var(--mono); color: var(--muted); white-space: nowrap; }
+  table.cases td .how { display: block; font-size: 12px; line-height: 1.5; }
+  table.cases td .exp { display: block; font-size: 12px; color: var(--muted); margin-top: 3px; }
+  tr[id] { scroll-margin-top: 80px; }
+  tr.flash > td { background: var(--accent-soft); transition: background .3s; }
+  table.data.td-rows td { vertical-align: top; }
+  table.cases tr.sep td { background: var(--bg); color: var(--muted); font-size: 12px; font-weight: 600; padding-top: 12px; }
   main { padding: 24px 28px 60px; }
   section[hidden] { display: none; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 24px; overflow: hidden; }
@@ -1618,6 +2142,7 @@ function page(data) {
   <button data-tab="db">Database</button>
   <button data-tab="uml">Class diagram</button>
   <button data-tab="tests">Tests</button>
+  <button data-tab="testdata">Test data</button>
   <button data-tab="classes">Object details</button>
 </nav>
 <main>
@@ -1645,11 +2170,13 @@ function page(data) {
       underlined = static · <span class="mono">..|&gt;</span> implements ·
       <span class="mono">--|&gt;</span> inherits · <span class="mono">*--</span> contains local class ·
       dashed arrows to tables and views = Open SQL · CDS: <span class="mono">..&gt;</span> data source,
-      <span class="mono">--&gt;</span> association · test class <span class="mono">..&gt;</span> class or CDS view it tests ·
+      <span class="mono">--&gt;</span> association · test class <span class="mono">..&gt;</span> class or CDS view it tests
+      and test data class it takes rows from ·
       the stereotype lists the concepts a class uses · click a box to open its details
     </div>
   </section>
   <section id="tab-tests" hidden></section>
+  <section id="tab-testdata" hidden></section>
   <section id="tab-classes" hidden></section>
 </main>
 
@@ -1710,6 +2237,8 @@ editorSelect.addEventListener("change", () => {
 function goTo(target) {
   const section = target.closest("main > section");
   if (section && section.hidden) showTab(section.id.slice(4));
+  const panel = target.closest(".subpanel");
+  if (panel && panel.hidden) showSubTab(section.id.slice(4), panel.id.split("-").slice(2).join("-"));
   for (let d = target.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
   target.scrollIntoView({ behavior: "smooth", block: "start" });
   target.classList.add("flash");
@@ -1751,11 +2280,21 @@ function placeLabel(u) {
 // tabs -------------------------------------------------------------------------------------
 const tabs = document.querySelectorAll("nav button");
 function showTab(name) {
-  if (!document.getElementById("tab-" + name)) name = "overview";
-  tabs.forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-  document.querySelectorAll("main > section").forEach((s) => { s.hidden = s.id !== "tab-" + name; });
-  if (name === "uml") renderDiagram();
-  history.replaceState(null, "", "#" + name);
+  // "tests/classes" selects the sub tab of a tab
+  let [main, sub] = String(name).split("/");
+  if (!document.getElementById("tab-" + main)) main = "overview";
+  tabs.forEach((b) => b.classList.toggle("active", b.dataset.tab === main));
+  document.querySelectorAll("main > section").forEach((s) => { s.hidden = s.id !== "tab-" + main; });
+  if (main === "uml") renderDiagram();
+  if (sub && document.getElementById("sub-" + main + "-" + sub)) showSubTab(main, sub);
+  const active = document.querySelector("#tab-" + main + " .subnav button.active");
+  history.replaceState(null, "", "#" + main + (active ? "/" + active.dataset.sub : ""));
+}
+function showSubTab(main, sub) {
+  const section = document.getElementById("tab-" + main);
+  section.querySelectorAll(".subnav button").forEach((b) => b.classList.toggle("active", b.dataset.sub === sub));
+  section.querySelectorAll(".subpanel").forEach((p) => { p.hidden = p.id !== "sub-" + main + "-" + sub; });
+  if (!section.hidden) history.replaceState(null, "", "#" + main + "/" + sub);
 }
 tabs.forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 
@@ -2079,6 +2618,15 @@ function buildMermaid() {
       if (target) lines.push("  " + ooNode(c) + " ..> " + target + " : tests");
     }
   }
+  // test class -> test data class it takes rows from
+  const dataEdges = new Set();
+  for (const d of model.testData) {
+    for (const p of d.providers) {
+      if (p.classId === d.classId || !shownOO.has(d.classId) || !shownOO.has(p.classId)) continue;
+      const k = ooNode(ooById.get(d.classId)) + " ..> " + ooNode(ooById.get(p.classId)) + " : test data";
+      if (!dataEdges.has(k)) { dataEdges.add(k); lines.push("  " + k); }
+    }
+  }
   for (const [id, name] of externals) lines.push("  class " + id + "[\"" + name + "\"] {\n    <<SAP>>\n  }");
   return lines.join("\n");
 }
@@ -2264,7 +2812,7 @@ function renderOverview() {
     tile(production.length, "classes (global and local)") +
     tile(tested.length + " / " + production.length, "classes with a test class", '<div class="bar" title="' + pct + ' %"><i style="width:' + pct + '%"></i></div>') +
     tile(testClasses.length, "test classes · " + testMethods + " test methods") +
-    tile(model.testData.length, "test data sets") +
+    tile('<a class="ref" href="#tab-testdata" title="Open the Test data tab">' + model.testData.length + '</a>', "test data sets") +
     tile(authObjectNames.size, "authorization objects checked · " + model.authChecks.length + " checks") +
     '</div>';
 
@@ -2394,16 +2942,206 @@ function renderTests() {
         '<span class="sub">in <span class="mono">' + esc(d.method) + '</span>' + (d.variable ? ' · <span class="mono">' + esc(d.variable) + '</span>' : '') + '</span>' +
         '<span>' + rowsLabel(d) + '</span>' +
         srcLink(d.file, d.line) + (d.valueLine && d.valueLine !== d.line ? ' <span class="sub">values at ' + srcLink(d.file, d.valueLine, "line " + d.valueLine) + '</span>' : '') +
-        '</div>' + dataTable(d) + '</div>').join("") +
+        providerLine(d) + (d.rowRefs && d.rowRefs.length ? '<span class="sub">Test data tab: ' + rowRefs(d) + '</span>' : '') + '</div>' + dataTable(d) + '</div>').join("") +
       '</div>';
   }).join("");
-  el.innerHTML = overview + '<h2 class="group">Test classes (' + testClasses.length + ')</h2>' + cards;
+  const current = el.querySelector(".subnav button.active");
+  const sub = current ? current.dataset.sub : "cases";
+  el.innerHTML = '<div class="subnav"><button data-sub="cases">Test cases (' + model.testCases.length + ')</button>' +
+    '<button data-sub="classes">Test classes (' + testClasses.length + ')</button></div>' +
+    '<div class="subpanel" id="sub-tests-cases">' + testCaseTable() + '</div>' +
+    '<div class="subpanel" id="sub-tests-classes">' + overview + '<h2 class="group">Test classes (' + testClasses.length + ')</h2>' + cards + '</div>';
+  el.querySelectorAll(".subnav button").forEach((b) => b.addEventListener("click", () => showSubTab("tests", b.dataset.sub)));
+  showSubTab("tests", sub);
+  const filter = () => {
+    const q = document.getElementById("tc-filter").value.trim().toLowerCase();
+    let n = 0;
+    el.querySelectorAll("#tc-table tbody tr").forEach((tr) => {
+      if (tr.classList.contains("sep")) return;
+      const show = !q || tr.dataset.text.indexOf(q) >= 0;
+      tr.hidden = !show;
+      if (show) n++;
+    });
+    el.querySelectorAll("#tc-table tbody tr.sep").forEach((tr) => {
+      tr.hidden = !el.querySelector('#tc-table tbody tr[data-class="' + tr.dataset.class + '"]:not([hidden])');
+    });
+    document.getElementById("tc-count").textContent = n + " of " + model.testCases.length + " test cases shown";
+  };
+  document.getElementById("tc-filter").addEventListener("input", filter);
+  filter();
+}
+function testCaseTable() {
+  if (!model.testCases.length) return '<p class="empty">No test methods found.</p>';
+  const pad = String(model.testCases.length).length < 2 ? 2 : String(model.testCases.length).length;
+  let lastClass = "";
+  const rows = model.testCases.map((t) => {
+    const c = ooById.get(t.classId);
+    let sep = "";
+    if (t.classId !== lastClass) {
+      lastClass = t.classId;
+      sep = '<tr class="sep" data-class="' + esc(t.classId) + '"><td colspan="6"><a class="ref mono" href="#' + testAnchor(t.classId) + '">' + esc(c ? ooLabel(c) : t.className) + '</a>' +
+        (c && c.description ? ' · ' + esc(c.description) : '') +
+        (t.riskLevel || t.duration ? ' · ' + esc([t.riskLevel && "risk level " + t.riskLevel, t.duration && "duration " + t.duration].filter(Boolean).join(", ").toLowerCase()) : '') + '</td></tr>';
+    }
+    const what = t.what.length ? t.what.map((w) => ooRef(w.id) + ' <span class="mono">→ ' + esc(w.methods.join(", ")) + '</span>').join("<br>") : '<span class="empty">no call of the code under test found</span>';
+    const e = t.expected;
+    const expected = e ? 'expects ' + '<span class="mono">' + esc(e.exception) + '</span>' +
+        e.messages.map((m) => ' · ' + esc((e.messageClass ? e.messageClass + " " : "") + m.no) + (m.text ? ' “' + esc(m.text) + '”' : '')).join("")
+      : t.assertions + (t.assertions === 1 ? ' check' : ' checks') + ' of the result';
+    const why = (t.why ? esc(t.why) + '<span class="exp">' + expected + '</span>' : expected.charAt(0).toUpperCase() + expected.slice(1));
+    let dataNo = 0;
+    const how = t.how.map((h) => {
+      if (/^test data:/.test(h) && t.testData[dataNo] !== undefined) {
+        const d = model.testData[t.testData[dataNo]];
+        return '<span class="how"><a class="ref" href="#tdo-' + t.testData[dataNo++] + '">' + esc(h) + '</a>' + (d.rowRefs && d.rowRefs.length ? ' · ' + rowRefs(d) : '') + '</span>';
+      }
+      return '<span class="how">' + esc(h) + '</span>';
+    }).join("") || '<span class="empty">no test double</span>';
+    const text = [t.no, t.className, t.method, t.description, t.why, e ? e.exception : ""].concat(t.what.flatMap((w) => [w.name].concat(w.methods)), t.how, e ? e.messages.map((m) => m.no + " " + m.text) : []).join(" ").toLowerCase();
+    return sep + '<tr id="tc-' + t.no + '" data-class="' + esc(t.classId) + '" data-text="' + esc(text) + '">' +
+      '<td class="no">T' + String(t.no).padStart(pad, "0") + '</td><td>' + what + '</td><td>' + why + '</td><td>' + how + '</td>' +
+      '<td>' + esc(t.description) + '</td><td>' + srcLink(t.file, t.line, t.method) + '</td></tr>';
+  }).join("");
+  return '<div class="card"><div class="head"><h2>Test cases</h2><span class="desc">one row per test method · why: ABAP Doc of the test method or the comment it starts with, ' +
+    'then the expected outcome · how: test doubles of the fixture and the method, test data, Open SQL in the test</span></div>' +
+    '<div class="body"><div class="toolbar"><input type="search" id="tc-filter" placeholder="Filter by method, class, message, double ..."><span class="sub" id="tc-count"></span></div></div>' +
+    '<div class="scroll"><table class="grid cases" id="tc-table"><thead><tr><th>No.</th><th>What is tested</th><th>Why</th><th>How</th><th>Description</th><th>Test</th></tr></thead><tbody>' +
+    rows + '</tbody></table></div></div>';
+}
+
+function providerLine(d) {
+  if (!d.providers.length) return '';
+  return '<span class="sub">rows from ' + d.providers.map((p) => srcLink(p.file, p.line, (p.sameClass ? '' : (p.local ? p.owner + ' › ' : '') + p.className + (p.local || !p.forTesting ? '->' : '=>')) + p.method + '( )')).join(", ") + '</span>';
+}
+function providerList() {
+  const map = new Map();
+  model.testData.forEach((d, i) => d.providers.forEach((p) => {
+    const k = p.classId + "->" + p.method.toUpperCase();
+    if (!map.has(k)) map.set(k, Object.assign({}, p, { users: [] }));
+    map.get(k).users.push([d, i]);
+  }));
+  return [...map.values()].sort((a, b) => a.classId.localeCompare(b.classId) || a.method.localeCompare(b.method));
+}
+const rowAnchor = (table, no) => "tdr-" + mid(table || "unknown") + "-" + no;
+const tcLabel = (no) => "T" + String(no).padStart(Math.max(2, String(model.testCases.length).length), "0");
+function rowRefs(d) {
+  // "R2, R1" links to the merged rows of the table in the Test data tab
+  if (!d.rowRefs || !d.rowRefs.length) return '';
+  return d.rowRefs.map((n) => '<a class="ref mono" href="#' + rowAnchor(d.table, n) + '" title="row ' + n + ' of ' + esc(d.table || "unknown table") + ' in the Test data tab">R' + n + '</a>').join(", ");
+}
+function renderTestData() {
+  const el = document.getElementById("tab-testdata");
+  const list = model.testData.map((d, i) => [d, i]);
+  const groups = model.testDataTables;
+  if (!groups.length) {
+    el.innerHTML = '<p class="empty">No database tables and no test data found.</p>';
+    return;
+  }
+  const providers = providerList();
+  const withData = groups.filter((g) => g.rows.length || g.sets.length);
+  const tile = (n, label) => '<div class="tile"><b>' + n + '</b><span>' + esc(label) + '</span></div>';
+  const tiles = '<div class="tiles">' +
+    tile(withData.length + " / " + groups.length, "database tables with test data") +
+    tile(groups.reduce((n, g) => n + g.rows.length, 0), "distinct rows") +
+    tile(list.length, "test data sets") +
+    tile(new Set(model.testCases.filter((t) => t.testData.length).map((t) => t.no)).size, "tests that insert test data") +
+    tile(providers.length, "provider methods") + '</div>';
+
+  const testClasses = [...new Set(list.map(([d]) => d.classId))];
+  const toolbar = '<div class="card"><div class="body"><div class="toolbar">' +
+    '<input type="search" id="td-filter" placeholder="Filter by table, value, test, method ...">' +
+    '<select id="td-class"><option value="">All test classes</option>' + testClasses.map((id) => '<option value="' + esc(id) + '">' + esc(ooLabel(ooById.get(id) || { name: id })) + '</option>').join("") + '</select>' +
+    '<label><input type="checkbox" id="td-empty" checked> Tables without test data</label>' +
+    '<span class="sub" id="td-count"></span></div></div></div>';
+
+  const cards = groups.map((g) => {
+    const head = '<div class="head"><h2>' + (g.table ? (ddicIndex.has(g.table) ? '<a class="ref mono" href="#' + anchor(g.table) + '" title="table in the Database tab">' + esc(g.table) + '</a>' : '<span class="mono">' + esc(g.table) + '</span>') : 'unknown table') + '</h2>' +
+      '<span class="desc">' + esc([g.kind, g.description].filter(Boolean).join(" · ")) + '</span>' +
+      (g.rows.length ? chip(g.rows.length + (g.rows.length === 1 ? " row" : " rows")) + chip(g.sets.length + (g.sets.length === 1 ? " test data set" : " test data sets"))
+        : chip(g.sets.length ? "rows built at runtime" : "no test data", g.sets.length ? "muted" : "warn")) + '</div>';
+    if (!g.sets.length) return '<div class="card td-group td-none" id="tdt-' + mid(g.table) + '">' + head + '</div>';
+
+    const defined = '<div class="tdata"><div class="line"><b>Add test data in</b>' +
+      g.definedIn.map((x) => srcLink(x.file, x.line, x.label) + (x.provider ? '' : '')).join(" · ") +
+      '<span class="sub">· the "Defined in" column opens the line of each row</span></div></div>';
+    const rows = g.rows.length ? '<div class="scroll"><table class="data td-rows"><thead><tr><th>#</th><th>Used by tests</th>' + g.fields.map((f) => '<th>' + esc(f) + '</th>').join("") +
+      '<th>Defined in</th></tr></thead><tbody>' +
+      g.rows.map((r) => {
+        const text = [g.table].concat(Object.values(r.values), r.users.map((u) => tcLabel(u.testCase) + " " + u.className + " " + u.method), r.sources.map((x) => x.where)).join(" ").toLowerCase();
+        return '<tr id="' + rowAnchor(g.table, r.no) + '" data-text="' + esc(text) + '" data-classes="' + esc(r.users.map((u) => u.classId).join(" ")) + '">' +
+          '<td class="mono">R' + r.no + '</td>' +
+          '<td>' + r.users.map((u) => u.testCase ? '<a class="ref mono" href="#tc-' + u.testCase + '" title="' + esc(u.className + "->" + u.method) + '">' + tcLabel(u.testCase) + '</a>'
+            : '<span class="mono" title="' + esc(u.className + "->" + u.method) + '">' + esc(u.method) + '</span>').join(" ") + '</td>' +
+          g.fields.map((f) => '<td>' + esc(r.values[f] ?? "") + '</td>').join("") +
+          '<td>' + r.sources.map((x) => {
+            const short = x.where.replace(/^.*(=>|->)/, "") + ":" + x.line;
+            const href = srcHref(x.file, x.line);
+            return href ? '<a class="src mono" href="' + esc(href) + '" title="' + esc(x.where + " · " + x.file + ":" + x.line) + '">' + esc(short) + '</a>' : '<span class="mono" title="' + esc(x.where) + '">' + esc(short) + '</span>';
+          }).join("<br>") + '</td></tr>';
+      }).join("") + '</tbody></table></div>' : '';
+
+    const sets = '<div class="tdata"><div class="line"><b>Tests that insert this data</b></div><table class="grid td-sets"><thead><tr><th>Test</th><th>Test class</th><th>Inserted with</th><th>Rows</th><th>Taken from</th><th>Insert at</th></tr></thead><tbody>' +
+      g.sets.map((i) => {
+        const d = model.testData[i];
+        const t = model.testCases.find((x) => x.testData.indexOf(i) >= 0);
+        const c = ooById.get(d.classId);
+        const text = [g.table, d.className, d.method, d.env, t ? tcLabel(t.no) : ""].concat(d.providers.map((p) => p.className + " " + p.method)).join(" ").toLowerCase();
+        return '<tr id="tdo-' + i + '" data-text="' + esc(text) + '" data-classes="' + esc(d.classId) + '">' +
+          '<td>' + (t ? '<a class="ref mono" href="#tc-' + t.no + '">' + tcLabel(t.no) + '</a> ' : '') + '<span class="mono">' + esc(d.method) + '</span></td>' +
+          '<td>' + (c ? '<a class="ref mono" href="#' + testAnchor(c.id) + '">' + esc(ooLabel(c)) + '</a>' : esc(d.className)) + '</td>' +
+          '<td><span class="chip c-test">' + esc(d.env) + '</span></td>' +
+          '<td>' + (rowRefs(d) || rowsLabel(d)) + '</td>' +
+          '<td>' + (d.providers.length ? d.providers.map((p) => srcLink(p.file, p.line, p.className.toLowerCase() + (p.local ? "->" : "=>") + p.method.toLowerCase() + "( )")).join("<br>") : '<span class="chip muted">inline</span>') + '</td>' +
+          '<td>' + srcLink(d.file, d.line) + '</td></tr>';
+      }).join("") + '</tbody></table></div>';
+    return '<div class="card td-group" id="tdt-' + mid(g.table) + '">' + head + defined + rows + sets + '</div>';
+  }).join("");
+
+  const providerCard = '<div class="card"><div class="head"><h2>Test data providers</h2><span class="desc">methods the rows come from: ' +
+    'helper methods of a test class, or a test data class shared by several tests</span></div>' +
+    (providers.length ? '<div class="scroll"><table class="grid"><thead><tr><th>Method</th><th>Class</th><th>Kind</th><th>Returns</th><th>Used by</th></tr></thead><tbody>' +
+      providers.map((p) => {
+        const own = p.users.every(([d]) => d.classId === p.classId);
+        return '<tr><td>' + srcLink(p.file, p.line, p.method + "( )") + '</td><td>' + ooRef(p.classId) + '</td>' +
+          '<td>' + (own ? '<span class="chip muted">helper method of the test class</span>'
+            : '<span class="chip c-test">test data class' + (p.forTesting ? ' · FOR TESTING' : '') + (p.local ? ' · local' : ' · global') + '</span>') + '</td>' +
+          '<td class="mono">' + esc(p.returns) + (p.table && p.table !== String(p.returns).toUpperCase() ? ' <span class="dir">(' + ref(p.table) + ')</span>' : '') + '</td>' +
+          '<td>' + p.users.map(([d, i]) => '<a class="ref mono" href="#tdo-' + i + '">' + esc(ooLabel(ooById.get(d.classId) || { name: d.className }) + "->" + d.method) + '</a>').join("<br>") + '</td></tr>';
+      }).join("") + '</tbody></table></div>'
+      : '<p class="empty" style="padding:10px 18px">All rows are written inline in the test methods (VALUE #( ... )). ' +
+        'A test data class with methods that return the rows lets several tests share them.</p>') + '</div>';
+
+  el.innerHTML = tiles + toolbar + '<h2 class="group">Database tables (' + groups.length + ')</h2>' + cards + providerCard;
+  const filter = () => {
+    const q = document.getElementById("td-filter").value.trim().toLowerCase();
+    const cls = document.getElementById("td-class").value;
+    const empty = document.getElementById("td-empty").checked;
+    let n = 0;
+    el.querySelectorAll(".td-group").forEach((g) => {
+      if (g.classList.contains("td-none")) {
+        g.hidden = !empty || !!cls || (!!q && g.id.toLowerCase().indexOf(q.replace(/[^a-z0-9_]/g, "_")) < 0);
+        return;
+      }
+      let shown = 0;
+      g.querySelectorAll("tr[data-text]").forEach((tr) => {
+        const show = (!cls || tr.dataset.classes.split(" ").indexOf(cls) >= 0) && (!q || tr.dataset.text.indexOf(q) >= 0);
+        tr.hidden = !show;
+        if (show && tr.id.indexOf("tdr-") === 0) n++;
+        if (show) shown++;
+      });
+      g.hidden = !shown;
+    });
+    document.getElementById("td-count").textContent = n + " rows shown";
+  };
+  ["td-filter", "td-class", "td-empty"].forEach((id) => document.getElementById(id).addEventListener(id === "td-filter" ? "input" : "change", filter));
+  filter();
 }
 
 function renderAll() {
   renderOverview();
   renderDb();
   renderTests();
+  renderTestData();
   renderClasses();
 }
 renderAll();
